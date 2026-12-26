@@ -1,0 +1,32 @@
+name: Import reviewed v0.1.11 source
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  import:
+    if: github.repository == 'EbonyWolf200/fooyang' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify source and update repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          asset=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft and .name == "Fooyang v0.1.11 Alpha") | .assets[] | select(.name == "fooyang-v0.1.11-alpha-source.zip") | .id')
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "$dir/source.zip"
+          printf '%s  %s\n' '9256244df079246ff74fce147143ffbe5d3e16e72c7bc790b0550d4b8c1edf9e' "$dir/source.zip" | sha256sum --check
+          unzip -q "$dir/source.zip" -d "$dir/files"
+          for path in src res tests tools artwork AndroidManifest.xml README.md LICENSE build.sh test.sh AUTOMATION.md .gitignore; do
+            cp -a "$dir/files/$path" .
+            git add -- "$path"
+          done
+          git diff --cached --check
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Update Fooyang source to v0.1.11 Alpha'
+          git push origin HEAD:refs/heads/main
