@@ -642,6 +642,7 @@ public final class FooyangActivity extends Activity {
     h.addView(tabs);
     add(root, libraryTabScroller(h, tabs), -1, 46);
     space(root, 6);
+    if (category.equals("Folders")) addStorageDropdown();
     LinearLayout searchRow = row();
     searchBox = new EditText(this);
     searchBox.setSingleLine();
@@ -830,7 +831,50 @@ public final class FooyangActivity extends Activity {
         .show();
   }
 
+  private String folderStorage() {
+    return FolderLocation.selection(store.prefs.getString("folder_storage", FolderLocation.BOTH));
+  }
+
+  private void addStorageDropdown() {
+    LinearLayout line = row();
+    weight(line, txt("Storage", 13, muted));
+    String current = folderStorage();
+    ListPopupWindow menu = new ListPopupWindow(this);
+    TextView trigger = button(current + " ▾", menu::show);
+    trigger.setContentDescription("Folder storage: " + current + ". Choose storage");
+    trigger.setGravity(Gravity.CENTER);
+    add(line, trigger, 114, 44);
+    add(root, line, -1, -2);
+    space(root, 6);
+
+    String[] values = {FolderLocation.INTERNAL, FolderLocation.EXTERNAL, FolderLocation.BOTH};
+    String[] labels = {"Internal", "External (SD / USB)", "Both"};
+    menu.setAnchorView(trigger);
+    menu.setDropDownGravity(Gravity.END);
+    menu.setWidth(dp(190));
+    menu.setModal(true);
+    menu.setBackgroundDrawable(round(panel, 12));
+    menu.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, labels) {
+      @Override public View getView(int position, View recycled, ViewGroup parent) {
+        String label = labels[position];
+        boolean active = values[position].equals(current);
+        TextView row = txt(label + (active ? " ✓" : ""), 15, active ? accent : fg);
+        row.setPadding(dp(14), 0, dp(14), 0);
+        row.setMinHeight(dp(46));
+        return row;
+      }
+    });
+    menu.setOnItemClickListener((parent, view, index, id) -> {
+      menu.dismiss();
+      if (values[index].equals(current)) return;
+      store.prefs.edit().putString("folder_storage", values[index]).apply();
+      group = null;
+      showLibrary();
+    });
+  }
+
   String displayGroup(String key) {
+    if (category.equals("Folders")) return FolderLocation.display(key);
     return category.equals("Albums") && key.contains("\u001f")
         ? key.substring(key.indexOf('\u001f') + 1)
         : key;
@@ -861,7 +905,13 @@ public final class FooyangActivity extends Activity {
       } else if (group.equals("Recently played")) {
         for (Track t : library) if (store.prefs.getLong("recent:" + t.uri, 0) > 0) source.add(t);
       } else source.addAll(store.playlists().getOrDefault(group, new ArrayList<>()));
-    } else for (Track t : library) if (group == null || groupKey(t).equals(group)) source.add(t);
+    } else {
+      boolean folders = category.equals("Folders");
+      String storage = folders ? folderStorage() : FolderLocation.BOTH;
+      for (Track t : library)
+        if ((!folders || FolderLocation.matches(t, storage))
+            && (group == null || groupKey(t).equals(group))) source.add(t);
+    }
     String q = search.trim().toLowerCase(Locale.ROOT);
     if (!q.isEmpty()) source.removeIf(t -> !t.search().contains(q));
     if (category.equals("Playlists")
@@ -979,7 +1029,12 @@ public final class FooyangActivity extends Activity {
       items.add(new Item("+", "New playlist", "Create your own collection", "", "+"));
       status.setText("Your playlists");
     } else if (!category.equals("Tracks") && group == null) {
-      TreeMap<String, ArrayList<Track>> m = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+      boolean folders = category.equals("Folders");
+      Comparator<String> folderSort = Comparator
+          .comparing(FolderLocation::display, String.CASE_INSENSITIVE_ORDER)
+          .thenComparing(Comparator.naturalOrder());
+      TreeMap<String, ArrayList<Track>> m =
+          new TreeMap<>(folders ? folderSort : String.CASE_INSENSITIVE_ORDER);
       for (Track t : visibleTracks()) m.computeIfAbsent(groupKey(t), k -> new ArrayList<>()).add(t);
       for (Map.Entry<String, ArrayList<Track>> e : m.entrySet()) {
         Track t = e.getValue().get(0);
@@ -987,6 +1042,8 @@ public final class FooyangActivity extends Activity {
             category.equals("Albums")
                 ? t.albumArtist + " • " + e.getValue().size() + " tracks"
                 : e.getValue().size() + " tracks";
+        if (folders && FolderLocation.BOTH.equals(folderStorage()))
+          sub = FolderLocation.storage(t) + " • " + sub;
         Item item = new Item(e.getKey(), displayGroup(e.getKey()), sub, "›",
             category.equals("Folders") ? "▱" : category.equals("Albums") ? "◉" : "♫");
         if (showsLibraryCovers()) {
@@ -1030,7 +1087,9 @@ public final class FooyangActivity extends Activity {
               screen.equals("queue") ? "Queue is empty" : "No music found",
               screen.equals("queue")
                   ? "Choose tracks from the library"
-                  : "Grant audio access, import a file, or rescan",
+                  : category.equals("Folders")
+                      ? "Try another storage location, clear search, or rescan"
+                      : "Grant audio access, import a file, or rescan",
               "",
               "—"));
     }

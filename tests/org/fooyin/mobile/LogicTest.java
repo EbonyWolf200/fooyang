@@ -142,6 +142,24 @@ public final class LogicTest {
     check(LibraryCategories.restore("Playlists|unknown|Playlists|Tracks").equals(Arrays.asList(
         "Playlists", "Tracks", "Albums", "Artists", "Album artists", "Folders", "Genres")),
         "invalid categories never hide or duplicate tabs");
+    Track internalMusic = new Track("content://media/external_primary/audio/media/19",
+        "Song", "", "", "", "", "Internal storage / Music/Synth/", "", "", 0, 0, 0, 0);
+    Track sdMusic = new Track("content://media/abcd-1234/audio/media/19",
+        "Song", "", "", "", "", "abcd-1234 / Music/Synth/", "", "", 0, 0, 0, 0);
+    Track pickedMusic = new Track("content://com.android.providers.downloads.documents/document/x",
+        "Song", "", "", "", "", "Imported files", "", "", 0, 0, 0, 0);
+    check(FolderLocation.matches(internalMusic, "Internal") && !FolderLocation.matches(internalMusic, "External"),
+        "Android external_primary is the internal shared storage");
+    check(FolderLocation.matches(sdMusic, "External") && !FolderLocation.matches(sdMusic, "Internal"),
+        "SD or USB volume is external");
+    check(FolderLocation.matches(pickedMusic, "Both") && !FolderLocation.matches(pickedMusic, "External")
+        && !FolderLocation.matches(pickedMusic, "Internal"), "imports remain in Both");
+    check(FolderLocation.display(internalMusic.folder).equals("Music/Synth")
+        && FolderLocation.display(sdMusic.folder).equals("Music/Synth")
+        && !internalMusic.folder.equals(sdMusic.folder), "same names retain distinct folder keys");
+    check(FolderLocation.display("Internal storage / /storage/emulated/0/Music/Test").equals("Music/Test")
+        && FolderLocation.display("abcd-1234 / /storage/abcd-1234/Music/Test").equals("Music/Test")
+        && FolderLocation.display("Internal storage / ").equals("Storage root"), "legacy and root paths");
     check(FooyinLogic.coverFit(580, 387, 310, 72, 242) == 193, "cover shrinks to fit");
     check(FooyinLogic.coverFit(900, 387, 310, 72, 242) == 242, "cover stays bounded");
     check(FooyinLogic.coverFit(410, 387, 310, 72, 242) == 72, "allow access via scrolling in short windows");
@@ -284,7 +302,7 @@ public final class LogicTest {
         && ArtworkRequest.scaleEdge(600, 1200, 320) == 160
         && ArtworkRequest.scaleEdge(24, 24, 320) == 24, "artwork size bound and aspect ratio");
     System.out.println(
-        "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle and random order, library category order, update validation, loudness and sample peak, FLAC"
+        "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle and random order, library category order and storage filtering, update validation, loudness and sample peak, FLAC"
             + " and ID3 tag parsing, LRC synchronization, continuous seek, reversed PCM, artwork request ordering");
   }
 }

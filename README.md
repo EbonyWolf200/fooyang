@@ -1,4 +1,4 @@
-# Fooyang — Android music player (0.2.3 Beta)
+# Fooyang — Android music player (0.2.4 Beta)
 
 The unofficial fooyin mobile companion.
 
@@ -49,6 +49,13 @@ and device equalizer are newly written against the Android platform SDK.
   parser/runtime. No automatic smart playlists or desktop plugins.
 - Device DSP, USB behavior, and codec support vary by device. This is a beta,
   not a production release.
+
+## Beta 0.2.4
+
+- **Folders → Storage** switches between Internal, External (SD/removable),
+  and Both. Folder titles show relative paths; with Both selected, a subtitle
+  distinguishes same-named folders on different storage locations.
+  File-picker imports remain visible under Both.
 
 ## Beta 0.2.3
 
@@ -234,7 +241,7 @@ export ECJ_JAR=/path/to/ecj-3.39.0.jar
 ./build.sh
 ```
 
-The script creates build/fooyang-v0.2.3-beta.apk. By default, it creates
+The script creates build/fooyang-v0.2.4-beta.apk. By default, it creates
 a local development key if none exists. The signing key is intentionally
 excluded from this source archive. Keep a signing key private. Android will
 not install a later build with a different signing certificate as an update.
