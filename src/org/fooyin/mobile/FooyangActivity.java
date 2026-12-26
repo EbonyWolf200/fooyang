@@ -479,7 +479,7 @@ public final class FooyangActivity extends Activity {
     LinearLayout info = row();
     status = txt("Scanning music…", 12, muted);
     weight(info, status);
-    add(info, button("Shuffle all", () -> playVisible(true)), 100, 40);
+    add(info, button(orderLabel() + " all", () -> playVisible(true)), 100, 40);
     add(root, info, -1, -2);
     list = new ListView(this);
     list.setDivider(null);
@@ -719,26 +719,28 @@ public final class FooyangActivity extends Activity {
     ArrayList<Item> items = new ArrayList<>();
     if (screen.equals("queue")) {
       if (playback != null) {
+        boolean random = playback.randomActive();
         int currentPosition = playback.order.indexOf(playback.index);
         for (int position = 0; position < playback.order.size(); position++) {
           int i = playback.order.get(position);
           Track t = playback.queue.get(i);
-          String state = i == playback.index ? "Now • " : position < currentPosition ? "Earlier • " : "";
+          String state = i == playback.index ? "Now • " : !random && position < currentPosition ? "Earlier • " : "";
           Item item =
               new Item(
                   t,
                   t.title,
                   state + t.artist + " • " + t.album,
                   Track.time(t.duration),
-                  i == playback.index ? "▶" : String.valueOf(position + 1));
+                  i == playback.index ? "▶" : random ? "·" : String.valueOf(position + 1));
           item.queueIndex = i;
           items.add(item);
         }
-        queueShuffle.setText(playback.shuffle ? "Shuffle •" : "Shuffle");
+        queueShuffle.setText(orderLabel() + (playback.shuffle ? " •" : ""));
         queueShuffle.setTextColor(playback.shuffle ? accent : muted);
       }
       if (status != null)
-        status.setText(items.size() + " tracks in play order"
+        status.setText(items.size() + (playback != null && playback.randomActive()
+                ? " tracks in random pool" : " tracks in play order")
             + (playback != null && playback.repeat == 2 ? " • Repeat one" :
                playback != null && playback.repeat == 1 ? " • Repeat all" : ""));
     } else if (category.equals("Playlists") && group == null) {
@@ -1007,6 +1009,10 @@ public final class FooyangActivity extends Activity {
     }
   }
 
+  String orderLabel() {
+    return store.prefs.getBoolean("random_instead_of_shuffle", false) ? "Random" : "Shuffle";
+  }
+
   void playVisible(boolean shuffle) {
     ArrayList<Track> tracks = visibleTracks();
     if (tracks.isEmpty() || playback == null) return;
@@ -1044,6 +1050,8 @@ public final class FooyangActivity extends Activity {
                 "Add to playlist",
                 "Rate track",
                 "Track details"));
+    boolean random = playback != null && playback.randomActive();
+    if (random) options.remove(0);
     if (qIndex >= 0) options.add("Remove from queue");
     else if (category.equals("Playlists") && group != null && store.playlists().containsKey(group))
       options.add("Remove from playlist");
@@ -1052,7 +1060,7 @@ public final class FooyangActivity extends Activity {
         .setItems(
             options.toArray(new String[0]),
             (d, p) -> {
-              switch (p) {
+              switch (p + (random ? 1 : 0)) {
                 case 0:
                   if (playback != null) playback.enqueue(track, true);
                   break;
@@ -1224,7 +1232,7 @@ public final class FooyangActivity extends Activity {
     LinearLayout actions = row();
     status = txt("Queue", 12, muted);
     weight(actions, status);
-    queueShuffle = button("Shuffle", () -> {
+    queueShuffle = button(orderLabel(), () -> {
       if (playback != null) playback.toggleShuffle();
     });
     add(actions, queueShuffle, -2, 44);
@@ -1355,7 +1363,7 @@ public final class FooyangActivity extends Activity {
     space(body, 5);
     LinearLayout modes = row();
     modes.setGravity(Gravity.CENTER);
-    shuffleBtn = button("Shuffle", () -> {
+    shuffleBtn = button(orderLabel(), () -> {
       if (playback != null) playback.toggleShuffle();
       updatePlayer();
     });
@@ -1599,7 +1607,7 @@ public final class FooyangActivity extends Activity {
       nowTitle.setText(title);
       nowArtist.setText(sub);
       nowPlay.setText(active ? "Ⅱ" : "▶");
-      shuffleBtn.setText(playback.shuffle ? "Shuffle •" : "Shuffle");
+      shuffleBtn.setText(orderLabel() + (playback.shuffle ? " •" : ""));
       repeatBtn.setText(playback.repeat == 1 ? "All ↻" : playback.repeat == 2 ? "One ↻" : "Repeat");
       shuffleBtn.setTextColor(playback.shuffle ? accent : muted);
       repeatBtn.setTextColor(playback.repeat != 0 ? accent : muted);
@@ -2017,6 +2025,9 @@ public final class FooyangActivity extends Activity {
         store.prefs.getString("format", "%title%"),
         this::formatDialog);
     section(c, "Playback");
+    check(c, "Use Random instead of Shuffle", "random_instead_of_shuffle", false, () -> {
+      if (playback != null) playback.shuffleControlChanged();
+    });
     setting(c, "ReplayGain", store.prefs.getString("rg_mode", "Off"), this::gainDialog);
     setting(c, "Scan ReplayGain", "Measure tracks or the music library", this::scanChoices);
     setting(c, "Now Playing shortcuts", "Choose and reorder four buttons", this::shortcutDialog);

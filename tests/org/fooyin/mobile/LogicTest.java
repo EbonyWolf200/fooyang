@@ -112,6 +112,26 @@ public final class LogicTest {
     ArrayList<Integer> order = new ArrayList<>(Arrays.asList(3, 1, 0, 2, 4));
     FooyinLogic.removeFromOrder(order, 1);
     check(order.equals(Arrays.asList(2, 0, 1, 3)), "remove preserves shuffle order");
+    Track a = new Track("content://a", "A", "", "", "", "", "", "", "", 0, 0, 0, 0);
+    Track b = new Track("content://b", "B", "", "", "", "", "", "", "", 0, 0, 0, 0);
+    Track c = new Track("content://c", "C", "", "", "", "", "", "", "", 0, 0, 0, 0);
+    List<Track> pool = Arrays.asList(a, a, b, c);
+    RandomOrder fresh = new RandomOrder(new Random(42));
+    int[] hits = new int[4];
+    for (int i = 0; i < 10000; i++) hits[fresh.next(pool, 0, true, 2)]++;
+    check(hits[0] == 0 && hits[1] == 0 && Math.abs(hits[2] - hits[3]) < 500,
+        "manual draws ignore Repeat one, avoid immediate repeats, and stay uniform");
+    int automatic = fresh.next(pool, 0, false, 0);
+    fresh.next(pool, 0, true, 0);
+    check(automatic == fresh.next(pool, 0, false, 0), "preload and completion agree");
+    check(fresh.next(pool, 0, false, 2) == 0, "Repeat one still repeats automatically");
+    fresh.reset();
+    check(fresh.next(Arrays.asList(a,b), 0, false, 0) == 1, "two-track pool keeps playing");
+    fresh.reset();
+    check(fresh.next(Arrays.asList(a,b), 1, false, 0) == 0, "random can revisit before cycling a list");
+    check(fresh.next(Collections.singletonList(a), 0, false, 0) == -1, "one track ends when repeat is off");
+    check(fresh.next(Collections.singletonList(a), 0, false, 1) == 0, "one track repeats in Repeat all");
+    check(fresh.next(Collections.emptyList(), -1, true, 0) == -1, "empty pool cannot draw");
     check(FooyinLogic.coverFit(580, 387, 310, 72, 242) == 193, "cover shrinks to fit");
     check(FooyinLogic.coverFit(900, 387, 310, 72, 242) == 242, "cover stays bounded");
     check(FooyinLogic.coverFit(410, 387, 310, 72, 242) == 72, "allow access via scrolling in short windows");
@@ -254,7 +274,7 @@ public final class LogicTest {
         && ArtworkRequest.scaleEdge(600, 1200, 320) == 160
         && ArtworkRequest.scaleEdge(24, 24, 320) == 24, "artwork size bound and aspect ratio");
     System.out.println(
-        "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle order, update validation, loudness and sample peak, FLAC"
+        "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle and random order, update validation, loudness and sample peak, FLAC"
             + " and ID3 tag parsing, LRC synchronization, continuous seek, reversed PCM, artwork request ordering");
   }
 }

@@ -1,4 +1,4 @@
-# Fooyang — Android music player (0.1.14 Alpha)
+# Fooyang — Android music player (0.2.0 Beta)
 
 The unofficial fooyin mobile companion.
 
@@ -17,7 +17,7 @@ and device equalizer are newly written against the Android platform SDK.
   through Android's document picker.
 - No ads or telemetry. Audio and preferences remain local. Network access is used only for the opt-in GitHub updater.
 
-## Implemented in this alpha
+## Implemented in this beta
 - Tracks, albums, artists, album artists, folders, genres and playlists; search
   and multiple sort orders.
 - Queue, play-next, shuffle/repeat, progress restore, favorites, ratings and
@@ -40,16 +40,25 @@ and device equalizer are newly written against the Android platform SDK.
 - Preloading is a best-effort MediaPlayer feature; gapless transitions are not
   guaranteed. Disabled at non-default speed/pitch.
 - ReplayGain reads common existing tags and can also measure untagged tracks.
-  Playback attenuates via MediaPlayer volume; positive boosts are capped at
-  unity. Peak protection applies before EQ; it cannot guarantee no clipping
+  Playback attenuates via MediaPlayer volume and can boost with a supported
+  Android audio effect. Peak protection applies before EQ; it cannot guarantee no clipping
   during later processing. Tags and automatic scans are asynchronous.
 - Some metadata columns depend on MediaStore; virtual folder paths and manually
   imported file entries are not the full desktop directory browser.
 - FooScript support is a limited display-only subset rather than the original
   parser/runtime. No automatic smart playlists or desktop plugins.
-- Background playback, Dolby/device DSP, USB devices, actual codec playback,
-  and touch layout have not been device-tested. This is an alpha, not a
-  production release.
+- Device DSP, USB behavior, and codec support vary by device. This is a beta,
+  not a production release.
+
+## Beta 0.2.0
+
+- Shuffle is the default. **Settings → Playback → Use Random instead of Shuffle**
+  replaces the Shuffle buttons on Now Playing, Queue, and the library.
+- While Random is enabled, a short tap of **Previous** or **Next** draws another
+  track from the queue, and tracks can recur after a different track has played.
+  This is not a pre-shuffled list. The queue is shown as a pool, not a predicted
+  sequence. Holding Previous/Next still seeks. **Repeat one** applies to
+  automatic playback only; manual skips still draw another track.
 
 ## Alpha 0.1.14
 
@@ -198,7 +207,7 @@ export ECJ_JAR=/path/to/ecj-3.39.0.jar
 ./build.sh
 ```
 
-The script creates build/fooyang-v0.1.14-alpha.apk. By default, it creates
+The script creates build/fooyang-v0.2.0-beta.apk. By default, it creates
 a local development key if none exists. The signing key is intentionally
 excluded from this source archive. Keep a signing key private. Android will
 not install a later build with a different signing certificate as an update.

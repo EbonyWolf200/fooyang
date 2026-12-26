@@ -24,7 +24,8 @@ public final class PlaybackService extends Service {
   ArrayList<Track> queue = new ArrayList<>();
   ArrayList<Integer> order = new ArrayList<>();
   int index = -1;
-  boolean shuffle = false;
+  boolean shuffle = true;
+  private final RandomOrder randomOrder = new RandomOrder(new Random());
   int repeat = 0;
   MediaPlayer player, preloaded;
   SessionBoost gainEffect = new SessionBoost(), preloadGainEffect = new SessionBoost();
@@ -129,9 +130,9 @@ public final class PlaybackService extends Service {
     index = store.prefs.getInt("queue_index", -1);
     if (index < 0 || index >= queue.size()) index = queue.isEmpty() ? -1 : 0;
     resumePosition = store.prefs.getInt("queue_pos", 0);
-    shuffle = store.prefs.getBoolean("shuffle", false);
+    shuffle = store.prefs.getBoolean("shuffle", true);
     repeat = store.prefs.getInt("repeat", 0);
-    order = shuffle ? FooyinLogic.restoreOrder(store.prefs.getString("queue_order", ""), queue.size())
+    order = shuffle && !randomActive() ? FooyinLogic.restoreOrder(store.prefs.getString("queue_order", ""), queue.size())
                     : new ArrayList<Integer>();
     if (order.isEmpty()) reorder();
     audio = (AudioManager) getSystemService(AUDIO_SERVICE);
@@ -408,11 +409,12 @@ public final class PlaybackService extends Service {
   void enqueue(Track t, boolean playNext) {
     int where = playNext && index >= 0 ? index + 1 : queue.size();
     queue.add(where, t);
+    randomOrder.reset();
     if (index < 0) {
       index = 0;
       resumePosition = 0;
       reorder();
-    } else if (shuffle) {
+    } else if (shuffle && !randomActive()) {
       for (int j = 0; j < order.size(); j++)
         if (order.get(j) >= where) order.set(j, order.get(j) + 1);
       if (playNext) order.add(order.indexOf(index) + 1, where);
@@ -433,6 +435,7 @@ public final class PlaybackService extends Service {
     boolean currentRemoved = at == index;
     boolean active = reportsPlaying() || loading;
     queue.remove(at);
+    randomOrder.reset();
     FooyinLogic.removeFromOrder(order, at);
     index = replacement > at ? replacement - 1 : replacement;
     if (queue.isEmpty()) {
@@ -447,6 +450,7 @@ public final class PlaybackService extends Service {
   }
 
   void clearQueue() {
+    randomOrder.reset();
     queue.clear();
     index = -1;
     order.clear();
@@ -455,14 +459,18 @@ public final class PlaybackService extends Service {
     changed();
   }
 
+  boolean randomActive() {
+    return shuffle && store.prefs.getBoolean("random_instead_of_shuffle", false);
+  }
+
   void reorder() {
+    randomOrder.reset();
     order.clear();
-    if (shuffle) order = FooyinLogic.shuffle(queue.size(), index, new Random());
+    if (shuffle && !randomActive()) order = FooyinLogic.shuffle(queue.size(), index, new Random());
     else for (int i = 0; i < queue.size(); i++) order.add(i);
   }
 
-  void toggleShuffle() {
-    shuffle = !shuffle;
+  void shuffleControlChanged() {
     reorder();
     saveQueue();
     applyGain();
@@ -470,7 +478,13 @@ public final class PlaybackService extends Service {
     changed();
   }
 
+  void toggleShuffle() {
+    shuffle = !shuffle;
+    shuffleControlChanged();
+  }
+
   void cycleRepeat() {
+    randomOrder.reset();
     repeat = (repeat + 1) % 3;
     store.prefs.edit().putInt("repeat", repeat).apply();
     rebuildPreload();
@@ -478,6 +492,7 @@ public final class PlaybackService extends Service {
   }
 
   int nextIndex(boolean manual) {
+    if (randomActive()) return randomOrder.next(queue, index, manual, repeat);
     if (queue.isEmpty() || index < 0) return -1;
     if (repeat == 2 && !manual) return index;
     int at = order.indexOf(index);
@@ -502,6 +517,10 @@ public final class PlaybackService extends Service {
 
   void previous() {
     finishHeldTransport(heldTransport, true);
+    if (randomActive()) {
+      next(true);
+      return;
+    }
     if (position() > 3000) {
       seek(0);
       return;
@@ -593,6 +612,7 @@ public final class PlaybackService extends Service {
   }
 
   private void load(int i, int pos, boolean auto) {
+    randomOrder.reset();
     cancelAutoScan();
     releasePlayer();
     index = i;
@@ -714,6 +734,7 @@ public final class PlaybackService extends Service {
       preloadedIndex = -1;
       preloadReady = false;
       old.release();
+      randomOrder.reset();
       index = n;
       resumePosition = 0;
       prepared = true;
@@ -1027,7 +1048,7 @@ public final class PlaybackService extends Service {
   void saveQueue() {
     store.prefs.edit()
         .putString("queue", LibraryStore.encodeTracks(queue))
-        .putString("queue_order", shuffle ? FooyinLogic.encodeOrder(order) : "")
+        .putString("queue_order", shuffle && !randomActive() ? FooyinLogic.encodeOrder(order) : "")
         .putBoolean("shuffle", shuffle)
         .putInt("queue_index", index)
         .putInt("queue_pos", position())
