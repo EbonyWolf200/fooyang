@@ -25,6 +25,6 @@ cp "$OUT/base.apk" "$OUT/unsigned.apk"
 if [[ ! -f "$KEYSTORE" ]]; then
   keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEY_PASS" -keypass "$KEY_PASS" -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Fooyang development, O=Local development"
 fi
-"$TOOLS/apksigner" sign --v2-signing-enabled true --v3-signing-enabled true --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEY_PASS --key-pass env:KEY_PASS --out "$OUT/fooyang-v0.2.0-beta.apk" "$OUT/aligned.apk"
-"$TOOLS/apksigner" verify --verbose "$OUT/fooyang-v0.2.0-beta.apk"
-"$TOOLS/aapt2" dump badging "$OUT/fooyang-v0.2.0-beta.apk" | head -15
+"$TOOLS/apksigner" sign --v2-signing-enabled true --v3-signing-enabled true --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEY_PASS --key-pass env:KEY_PASS --out "$OUT/fooyang-v0.2.1-beta.apk" "$OUT/aligned.apk"
+"$TOOLS/apksigner" verify --verbose "$OUT/fooyang-v0.2.1-beta.apk"
+"$TOOLS/aapt2" dump badging "$OUT/fooyang-v0.2.1-beta.apk" | head -15

@@ -58,7 +58,9 @@ public final class FooyangActivity extends Activity {
       shuffleBtn,
       repeatBtn,
       lyricsText;
-  ImageView art;
+  ImageView art, miniPicture;
+  TextView miniArtFallback;
+  Bitmap miniArtworkShown;
   SeekBar seek;
   boolean dragging = false;
   private SeekPress seekPress;
@@ -132,6 +134,7 @@ public final class FooyangActivity extends Activity {
     super.onStart();
     closing = false;
     updateVisible = true;
+    refreshDynamicTheme();
     IntentFilter f = new IntentFilter(PlaybackService.ACTION);
     if (Build.VERSION.SDK_INT >= 33) registerReceiver(changed, f, Context.RECEIVER_NOT_EXPORTED);
     else registerReceiver(changed, f);
@@ -185,9 +188,44 @@ public final class FooyangActivity extends Activity {
     super.onDestroy();
   }
 
+  private boolean materialYou() {
+    return Build.VERSION.SDK_INT >= 31
+        && "Material You".equals(store.prefs.getString("theme", "Graphite"));
+  }
+
+  private boolean systemDark() {
+    int mode = getResources().getConfiguration().uiMode;
+    return (mode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+        == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+  }
+
+  private void refreshDynamicTheme() {
+    if (!materialYou()) return;
+    int oldBg = bg, oldPanel = panel, oldLine = line, oldFg = fg, oldMuted = muted, oldAccent = accent;
+    applyTheme();
+    if (bg == oldBg && panel == oldPanel && line == oldLine
+        && fg == oldFg && muted == oldMuted && accent == oldAccent) return;
+    switch (screen) {
+      case "settings": showSettings(); break;
+      case "queue": showQueue(); break;
+      case "now": showNow(); break;
+      default: showLibrary();
+    }
+  }
+
   void applyTheme() {
     String theme = store.prefs.getString("theme", "Graphite");
-    if (theme.equals("AMOLED")) {
+    boolean lightBars = theme.equals("Light");
+    if (materialYou()) {
+      boolean dark = systemDark();
+      bg = getColor(dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_10);
+      panel = getColor(dark ? android.R.color.system_neutral1_800 : android.R.color.system_neutral1_50);
+      line = getColor(dark ? android.R.color.system_neutral2_700 : android.R.color.system_neutral2_200);
+      fg = getColor(dark ? android.R.color.system_neutral1_50 : android.R.color.system_neutral1_900);
+      muted = getColor(dark ? android.R.color.system_neutral2_200 : android.R.color.system_neutral2_700);
+      accent = getColor(dark ? android.R.color.system_accent1_200 : android.R.color.system_accent1_700);
+      lightBars = !dark;
+    } else if (theme.equals("AMOLED")) {
       bg = 0xff000000;
       panel = 0xff111418;
       line = 0xff2a3036;
@@ -214,7 +252,7 @@ public final class FooyangActivity extends Activity {
     getWindow()
         .getDecorView()
         .setSystemUiVisibility(
-            theme.equals("Light")
+            lightBars
                 ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
                 : 0);
   }
@@ -267,7 +305,7 @@ public final class FooyangActivity extends Activity {
                 }
                 invalidateThumbs();
                 scanning = false;
-                if (screen.equals("library")) refreshRows();
+                if (screen.equals("library") || screen.equals("queue")) refreshRows();
               });
         });
   }
@@ -353,7 +391,9 @@ public final class FooyangActivity extends Activity {
                         nowArtist =
                             nowTime =
                                 nowRemain = nowPlay = shuffleBtn = repeatBtn = lyricsText = null;
-    art = null;
+    art = miniPicture = null;
+    miniArtFallback = null;
+    miniArtworkShown = null;
     seek = null;
     loadedArt = "";
     artRequest++;
@@ -388,7 +428,7 @@ public final class FooyangActivity extends Activity {
     TextView a = txt(name, 26, fg);
     a.setTypeface(null, Typeface.BOLD);
     add(titles, a, -1, -2);
-    if (name.equals("Fooyang")) add(titles, txt("MOBILE  /  ALPHA", 10, muted), -1, -2);
+    if (name.equals("Fooyang")) add(titles, txt("MOBILE  /  BETA", 10, muted), -1, -2);
     weight(h, titles);
     if (name.equals("Fooyang")) {
       add(h, button("⚙", this::showSettings), 48, 44);
@@ -504,10 +544,20 @@ public final class FooyangActivity extends Activity {
     mini = row();
     mini.setBackground(round(panel, 16));
     mini.setPadding(dp(12), dp(8), dp(9), dp(8));
-    TextView icon = txt("♫", 25, accent);
-    icon.setGravity(Gravity.CENTER);
-    icon.setBackground(round(bg, 12));
-    add(mini, icon, 46, 46);
+    FrameLayout artTile = new FrameLayout(this);
+    artTile.setBackground(round(bg, 12));
+    artTile.setClipToOutline(true);
+    artTile.setContentDescription("Open Now Playing");
+    miniArtFallback = txt("♫", 25, accent);
+    miniArtFallback.setGravity(Gravity.CENTER);
+    miniArtFallback.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    artTile.addView(miniArtFallback, -1, -1);
+    miniPicture = new ImageView(this);
+    miniPicture.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    miniPicture.setVisibility(View.INVISIBLE);
+    miniPicture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    artTile.addView(miniPicture, -1, -1);
+    add(mini, artTile, 46, 46);
     space(mini, 10);
     LinearLayout words = column();
     miniTitle = txt("Nothing playing", 15, fg);
@@ -520,7 +570,7 @@ public final class FooyangActivity extends Activity {
     add(words, miniSub, -1, -2);
     weight(mini, words);
     words.setOnClickListener(v -> showNow());
-    icon.setOnClickListener(v -> showNow());
+    artTile.setOnClickListener(v -> showNow());
     space(mini, 5);
     miniPlay = button("▶", this::toggle);
     miniPlay.setTextSize(20);
@@ -547,7 +597,7 @@ public final class FooyangActivity extends Activity {
       "Import audio files",
       "Create playlist",
       "Settings",
-      "About this alpha"
+      "About Fooyang"
     };
     dialogBuilder()
         .setTitle("Library")
@@ -836,7 +886,9 @@ public final class FooyangActivity extends Activity {
       h.sub.setText(item.sub);
       h.end.setText(item.end);
       h.glyph.setText(item.icon);
+      h.badge.setText(item.queueIndex >= 0 && !"·".equals(item.icon) ? item.icon : "");
       bindThumb(h, item);
+      h.updateBadge();
       return h.rowView;
     }
   }
@@ -845,6 +897,7 @@ public final class FooyangActivity extends Activity {
     final LinearLayout rowView = row();
     final TextView glyph = txt("", 18, accent), title = txt("", 16, fg),
         sub = txt("", 12, muted), end = txt("", 12, muted);
+    final TextView badge = txt("", 10, Color.WHITE);
     final ImageView picture = new ImageView(FooyangActivity.this);
     Future<?> job;
     String key;
@@ -862,6 +915,18 @@ public final class FooyangActivity extends Activity {
       picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
       picture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
       square.addView(picture, -1, -1);
+      badge.setSingleLine();
+      badge.setMaxWidth(dp(44));
+      badge.setGravity(Gravity.CENTER);
+      badge.setPadding(dp(4), 0, dp(4), 0);
+      badge.setBackground(round(0xd915181d, 4));
+      badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+      FrameLayout.LayoutParams badgeParams =
+          new FrameLayout.LayoutParams(-2, dp(16), Gravity.BOTTOM | Gravity.END);
+      badgeParams.setMarginEnd(dp(2));
+      badgeParams.bottomMargin = dp(2);
+      square.addView(badge, badgeParams);
+      badge.setVisibility(View.GONE);
       add(rowView, square, 46, 46);
       space(rowView, 10);
       LinearLayout col = column();
@@ -874,6 +939,11 @@ public final class FooyangActivity extends Activity {
       weight(rowView, col);
       space(rowView, 6);
       add(rowView, end, -2, -2);
+    }
+
+    void updateBadge() {
+      badge.setVisibility(picture.getVisibility() == View.VISIBLE
+          && badge.length() > 0 ? View.VISIBLE : View.GONE);
     }
   }
 
@@ -892,7 +962,7 @@ public final class FooyangActivity extends Activity {
   void bindThumb(RowViews h, Item item) {
     String key = null;
     ArrayList<Track> candidates = new ArrayList<>();
-    if (showsLibraryCovers()) {
+    if (showsLibraryCovers() || item.queueIndex >= 0) {
       if (item.artGroup != null && !item.artGroup.isEmpty()) {
         candidates.addAll(item.artGroup);
         key = category + ":" + item.key + ":" + candidates.get(0).uri;
@@ -948,6 +1018,7 @@ public final class FooyangActivity extends Activity {
     h.picture.setImageBitmap(bitmap);
     h.picture.setVisibility(View.VISIBLE);
     h.glyph.setVisibility(View.INVISIBLE);
+    h.updateBadge();
   }
 
   void selectRow(Item item) {
@@ -1589,8 +1660,19 @@ public final class FooyangActivity extends Activity {
     }
   }
 
+  private void updateMiniArtwork(Bitmap bitmap) {
+    if (miniPicture == null || miniArtworkShown == bitmap) return;
+    miniArtworkShown = bitmap;
+    miniPicture.setImageBitmap(bitmap);
+    miniPicture.setVisibility(bitmap == null ? View.INVISIBLE : View.VISIBLE);
+    miniArtFallback.setVisibility(bitmap == null ? View.VISIBLE : View.INVISIBLE);
+  }
+
   void updatePlayer() {
-    if (playback == null) return;
+    if (playback == null) {
+      updateMiniArtwork(null);
+      return;
+    }
     Track t = playback.current();
     boolean active = playback.reportsPlaying() || playback.loading;
     String title = t == null ? "Nothing playing" : t.title;
@@ -1599,6 +1681,7 @@ public final class FooyangActivity extends Activity {
             ? playback.error
             : t == null ? "Choose a track" : t.artist + " • " + t.album;
     if (miniTitle != null) {
+      updateMiniArtwork(playback.currentArtwork());
       miniTitle.setText(title);
       miniSub.setText(sub);
       miniPlay.setText(active ? "Ⅱ" : "▶");
@@ -1683,7 +1766,7 @@ public final class FooyangActivity extends Activity {
   void refreshCover(String key) {
     if (playback != null) playback.refreshArtworkForAlbum(key);
     invalidateThumbs();
-    if (screen.equals("library")) refreshRows();
+    if (screen.equals("library") || screen.equals("queue")) refreshRows();
     Track t = playback == null ? null : playback.current();
     if (art != null && t != null && key.equals(coverKey(t))) {
       loadedArt = "";
@@ -2013,7 +2096,9 @@ public final class FooyangActivity extends Activity {
             choose(
                 "Theme",
                 "theme",
-                new String[] {"Graphite", "AMOLED", "Light"},
+                Build.VERSION.SDK_INT >= 31
+                    ? new String[] {"Graphite", "AMOLED", "Light", "Material You"}
+                    : new String[] {"Graphite", "AMOLED", "Light"},
                 "Graphite",
                 () -> {
                   applyTheme();
@@ -2028,6 +2113,10 @@ public final class FooyangActivity extends Activity {
     check(c, "Use Random instead of Shuffle", "random_instead_of_shuffle", false, () -> {
       if (playback != null) playback.shuffleControlChanged();
     });
+    TextView randomHelp = txt("With Random on, Previous and Next each pick another track from "
+        + "the queue. A track can come up again before the whole queue plays.", 12, muted);
+    randomHelp.setPadding(dp(10), 0, dp(10), dp(8));
+    add(c, randomHelp, -1, -2);
     setting(c, "ReplayGain", store.prefs.getString("rg_mode", "Off"), this::gainDialog);
     setting(c, "Scan ReplayGain", "Measure tracks or the music library", this::scanChoices);
     setting(c, "Now Playing shortcuts", "Choose and reorder four buttons", this::shortcutDialog);
@@ -2681,7 +2770,7 @@ public final class FooyangActivity extends Activity {
 
   void about() {
     dialogBuilder()
-        .setTitle("Fooyang • alpha")
+        .setTitle("About Fooyang")
         .setMessage(
             getString(org.fooyin.mobile.unofficial.R.string.app_description) + "\n\n"
                 + "Fooyang adapts parts of fooyin 0.16.2 for Android.\n\n"
@@ -2697,6 +2786,8 @@ public final class FooyangActivity extends Activity {
   }
 
   AlertDialog.Builder dialogBuilder() {
+    if (materialYou())
+      return new AlertDialog.Builder(this, org.fooyin.mobile.unofficial.R.style.MaterialYouDialog);
     return new AlertDialog.Builder(
         this,
         store.prefs.getString("theme", "Graphite").equals("Light")

@@ -1075,6 +1075,11 @@ public final class PlaybackService extends Service {
         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
   }
 
+  Bitmap currentArtwork() {
+    Track t = current();
+    return t == null || artworkRequest.needsLoad(t.uri) ? null : mediaArtwork;
+  }
+
   void refreshArtworkForAlbum(String key) {
     Track item = current();
     if (item != null && CoverArt.key(item).equals(key)) {
