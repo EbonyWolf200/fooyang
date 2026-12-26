@@ -1,4 +1,4 @@
-# Fooyang — Android music player (0.1.12 Alpha)
+# Fooyang — Android music player (0.1.13 Alpha)
 
 The unofficial fooyin mobile companion.
 
@@ -50,6 +50,16 @@ and device equalizer are newly written against the Android platform SDK.
 - Background playback, Dolby/device DSP, USB devices, actual codec playback,
   and touch layout have not been device-tested. This is an alpha, not a
   production release.
+
+## Alpha 0.1.13
+
+- ReplayGain → Scan… → Music library runs independently of the player screen.
+  Tap **Hide** or Back to keep browsing; reopen **Scan…** to see progress or
+  stop it, or use **Stop** in the scan notification if notifications are enabled.
+  It continues when you go Home or lock the phone. Android can still interrupt
+  background work (for example, a force stop or foreground-service timeout).
+  Run the scan again to pick up unmeasured tracks; completed results are saved
+  track by track. Selecting a music folder does not start a loudness scan.
 
 ## Alpha 0.1.12
 
@@ -175,7 +185,7 @@ export ECJ_JAR=/path/to/ecj-3.39.0.jar
 ./build.sh
 ```
 
-The script creates build/fooyang-v0.1.12-alpha.apk. By default, it creates
+The script creates build/fooyang-v0.1.13-alpha.apk. By default, it creates
 a local development key if none exists. The signing key is intentionally
 excluded from this source archive. Keep a signing key private. Android will
 not install a later build with a different signing certificate as an update.

@@ -19,7 +19,15 @@ final class GainScanner {
     measurements = context.getSharedPreferences("rg_measurements_v1", Context.MODE_PRIVATE);
   }
 
-  private String key(Track t) {
+  void watch(SharedPreferences.OnSharedPreferenceChangeListener listener) {
+    measurements.registerOnSharedPreferenceChangeListener(listener);
+  }
+
+  void unwatch(SharedPreferences.OnSharedPreferenceChangeListener listener) {
+    measurements.unregisterOnSharedPreferenceChangeListener(listener);
+  }
+
+  String key(Track t) {
     return t.uri + "\u001f" + t.duration;
   }
 

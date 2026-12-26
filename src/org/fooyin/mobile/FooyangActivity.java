@@ -41,8 +41,7 @@ public final class FooyangActivity extends Activity {
   final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
   boolean updateBusy, updateVisible;
   String pendingUpdate;
-  final ExecutorService scanWorker = Executors.newSingleThreadExecutor();
-  Future<?> gainJob;
+  AlertDialog gainProgress;
   final ExecutorService worker = Executors.newSingleThreadExecutor();
   final Handler handler = new Handler(Looper.getMainLooper());
   LinearLayout root, mini;
@@ -139,7 +138,23 @@ public final class FooyangActivity extends Activity {
     binding = bindService(new Intent(this, PlaybackService.class), connection, BIND_AUTO_CREATE);
     handler.post(tick);
     if (!scanning) scan();
+    showScanFromIntent(getIntent());
     checkOnLaunch();
+  }
+
+  @Override
+  protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    showScanFromIntent(intent);
+  }
+
+  private void showScanFromIntent(Intent intent) {
+    if (intent == null || !GainScanService.OPEN.equals(intent.getAction())) return;
+    intent.setAction(null);
+    GainScanService.Job job = GainScanService.latest();
+    if (job != null) showGainProgress(job);
+    else toast("No ReplayGain scan running. Completed tracks stay saved.");
   }
 
   @Override
@@ -165,7 +180,7 @@ public final class FooyangActivity extends Activity {
     closing = true;
     updateWorker.shutdownNow();
     thumbWorker.shutdownNow();
-    scanWorker.shutdownNow();
+    if (gainProgress != null) gainProgress.dismiss();
     worker.shutdownNow();
     super.onDestroy();
   }
@@ -2334,84 +2349,97 @@ public final class FooyangActivity extends Activity {
   }
 
   void scanChoices() {
-    if (gainJob != null && !gainJob.isDone()) {
-      toast("A ReplayGain scan is already running");
+    GainScanService.Job latest = GainScanService.latest();
+    if (latest != null && latest.running()) {
+      showGainProgress(latest);
       return;
     }
+    String[] choices = latest == null
+        ? new String[]{"Current track", "Music library"}
+        : new String[]{"Current track", "Music library", "Last scan result"};
     dialogBuilder().setTitle("Scan ReplayGain")
-        .setItems(new String[]{"Current track", "Music library"}, (d, which) -> {
+        .setItems(choices, (d, which) -> {
           if (which == 0) {
             Track t = playback == null ? null : playback.current();
             if (t == null) { toast("Choose a track first"); return; }
             scanGain(Collections.singletonList(t));
-          } else {
+          } else if (which == 1) {
             if (library.isEmpty()) { toast("Scan or import music into the library first"); return; }
             scanGain(new ArrayList<>(library));
+          } else {
+            showGainProgress(latest);
           }
         }).setNegativeButton("Cancel", null).show();
   }
 
   void scanGain(List<Track> tracks) {
-    if (gainJob != null && !gainJob.isDone()) return;
+    GainScanService.Job job = GainScanService.begin(this, tracks);
+    if (job == null) return;
+    showGainProgress(job);
+    if (Build.VERSION.SDK_INT >= 33
+        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        && !store.prefs.getBoolean("rg_notification_asked", false)) {
+      store.prefs.edit().putBoolean("rg_notification_asked", true).apply();
+      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 41);
+    }
+  }
+
+  void showGainProgress(GainScanService.Job job) {
+    if (gainProgress != null) gainProgress.dismiss();
     LinearLayout content = column();
     content.setPadding(dp(20), dp(10), dp(20), 0);
-    TextView label = txt("Starting scan…", 14, fg);
+    TextView label = txt("", 14, fg);
     add(content, label, -1, -2);
     ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-    bar.setMax(tracks.size());
+    bar.setMax(job.total);
     add(content, bar, -1, 24);
-    AlertDialog dialog = dialogBuilder().setTitle("Measuring track loudness").setView(content)
-        .setNegativeButton("Stop", (d, w) -> { if (gainJob != null) gainJob.cancel(true); }).create();
-    dialog.setOnCancelListener(d -> { if (gainJob != null) gainJob.cancel(true); });
+    boolean canNotify = getSystemService(NotificationManager.class).areNotificationsEnabled();
+    TextView hint = txt(canNotify
+        ? "Hide this window and keep listening. Stop here or in the scan notification."
+        : "Hide this window and keep listening. Reopen ReplayGain → Scan… to stop.",
+        12, muted);
+    add(content, hint, -1, -2);
+    AlertDialog dialog = dialogBuilder().setTitle("Scanning ReplayGain").setView(content)
+        .setNegativeButton("Hide", null)
+        .setPositiveButton("Stop", null)
+        .create();
     dialog.show();
-    GainScanner scanner = new GainScanner(this);
-    gainJob = scanWorker.submit(() -> {
-      android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-      int scanned = 0, existing = 0, failed = 0;
-      try {
-        for (int i = 0; i < tracks.size(); i++) {
-          if (Thread.currentThread().isInterrupted()) return;
-          Track t = tracks.get(i);
-          int count = i;
-          runOnUiThread(() -> {
-            if (!closing && dialog.isShowing()) {
-              bar.setProgress(count);
-              label.setText((count + 1) + " / " + tracks.size() + " • " + t.title);
-            }
-          });
-          int result = scanner.scan(t, scanner.measured(t) ? new FooyinLogic.Gain() : TagReader.read(this, t));
-          if (result == GainScanner.SCANNED) scanned++;
-          else if (result == GainScanner.EXISTING) existing++;
-          else failed++;
-          if (result == GainScanner.SCANNED) runOnUiThread(() -> {
-            if (!closing && playback != null) {
-              Track current = playback.current();
-              boolean next = playback.preloadedIndex >= 0 && playback.preloadedIndex < playback.queue.size()
-                  && playback.queue.get(playback.preloadedIndex).uri.equals(t.uri);
-              if (next || (current != null && current.uri.equals(t.uri))) {
-                playback.applyGain();
-                updatePlayer();
-              }
-            }
-          });
-        }
-        String report = scanned + " scanned, " + existing + " already had gain, "
-            + failed + " could not be measured.";
-        runOnUiThread(() -> {
-          if (closing || !dialog.isShowing()) return;
-          dialog.dismiss();
-          dialogBuilder().setTitle("ReplayGain scan complete")
-              .setMessage(report + "\n\nResults are saved in the player. Use Track gain to apply them, including to the song already playing.")
-              .setPositiveButton("Use Track gain", (d, w) -> {
-                store.prefs.edit().putString("rg_mode", "Track").putBoolean("rg_apply", true).apply();
-                if (playback != null) playback.applyGain();
-                if (screen.equals("settings")) showSettings();
-                else updatePlayer();
-              })
-              .setNegativeButton("Done", null).show();
-        });
-      } catch (CancellationException ignored) {}
+    gainProgress = dialog;
+    Runnable poll = new Runnable() {
+      @Override public void run() {
+        if (closing || !dialog.isShowing()) return;
+        boolean running = job.running();
+        int done = job.done;
+        bar.setProgress(done);
+        label.setText(running
+            ? done + " of " + job.total + " checked" + (job.track.isEmpty() ? "" : "\n" + job.track)
+            : job.report() + "\n\nCompleted measurements stay saved in Fooyang.");
+        hint.setVisibility(running ? View.VISIBLE : View.GONE);
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setText(running ? "Hide" : "Close");
+        Button action = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        action.setText(running ? "Stop" : "Use Track gain");
+        action.setVisibility(running || job.done > 0 ? View.VISIBLE : View.GONE);
+        if (!running) dialog.setTitle(job.outcome);
+        if (running) handler.postDelayed(this, 400);
+      }
+    };
+    dialog.setOnDismissListener(d -> {
+      handler.removeCallbacks(poll);
+      if (gainProgress == dialog) gainProgress = null;
     });
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+      if ("Stop".contentEquals(dialog.getButton(AlertDialog.BUTTON_POSITIVE).getText())) {
+        GainScanService.stop(this, job);
+        return;
+      }
+      if (job.running()) return;
+      store.prefs.edit().putString("rg_mode", "Track").putBoolean("rg_apply", true).apply();
+      if (playback != null) playback.applyGain();
+      if (screen.equals("settings")) showSettings();
+      else updatePlayer();
+      dialog.dismiss();
+    });
+    poll.run();
   }
 
   void gainSlider(LinearLayout c, String label, String key) {

@@ -1,10 +1,12 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.fooyin.mobile.unofficial" android:versionCode="13" android:versionName="0.1.12-alpha">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.fooyin.mobile.unofficial" android:versionCode="14" android:versionName="0.1.13-alpha">
   <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
   <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
   <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING"/>
   <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <uses-permission android:name="android.permission.INTERNET"/>
   <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
@@ -21,5 +23,6 @@
     </activity-alias>
     <provider android:name="org.fooyin.mobile.UpdateFiles" android:authorities="org.fooyin.mobile.unofficial.updates" android:exported="false" android:grantUriPermissions="true"/>
     <service android:name="org.fooyin.mobile.PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" android:stopWithTask="false"/>
+    <service android:name="org.fooyin.mobile.GainScanService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" android:stopWithTask="false"/>
   </application>
 </manifest>

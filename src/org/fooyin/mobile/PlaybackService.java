@@ -102,11 +102,26 @@ public final class PlaybackService extends Service {
         }
       };
 
+  private final android.content.SharedPreferences.OnSharedPreferenceChangeListener scanSaved =
+      (prefs, key) -> {
+        Track playing = current();
+        boolean affectsCurrent = playing != null && scanner.key(playing).equals(key);
+        boolean affectsNext = preloadedIndex >= 0 && preloadedIndex < queue.size()
+            && scanner.key(queue.get(preloadedIndex)).equals(key);
+        if (!destroyed && affectsCurrent) {
+          applyGain();
+          changed();
+        } else if (!destroyed && affectsNext) {
+          applyPreloadGain();
+        }
+      };
+
   @Override
   public void onCreate() {
     super.onCreate();
     store = new LibraryStore(this);
     scanner = new GainScanner(this);
+    scanner.watch(scanSaved);
     queue = store.readTracks("queue");
     index = store.prefs.getInt("queue_index", -1);
     if (index < 0 || index >= queue.size()) index = queue.isEmpty() ? -1 : 0;
@@ -1143,6 +1158,7 @@ public final class PlaybackService extends Service {
   @Override
   public void onDestroy() {
     destroyed = true;
+    scanner.unwatch(scanSaved);
     if (artworkTask != null) artworkTask.cancel(true);
     artworkWorker.shutdownNow();
     mediaArtwork = null;
