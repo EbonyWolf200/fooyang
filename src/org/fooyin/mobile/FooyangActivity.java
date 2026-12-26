@@ -37,6 +37,7 @@ public final class FooyangActivity extends Activity {
   final LruCache<String, Boolean> missingThumbnails = new LruCache<>(700);
   final Map<String, ArrayList<Track>> artByAlbum = new HashMap<>();
   int thumbGeneration;
+  int libraryTabsScrollX;
   private static final int ALLOW_UPDATE_INSTALL = 40;
   final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
   boolean updateBusy, updateVisible;
@@ -439,6 +440,55 @@ public final class FooyangActivity extends Activity {
     space(root, 10);
   }
 
+  private FrameLayout libraryTabScroller(HorizontalScrollView scroller, LinearLayout tabs) {
+    FrameLayout strip = new FrameLayout(this);
+    strip.addView(scroller, -1, -1);
+    TextView left = tabScrollChevron(scroller, -1);
+    TextView right = tabScrollChevron(scroller, 1);
+    strip.addView(left, new FrameLayout.LayoutParams(dp(32), dp(44), Gravity.LEFT | Gravity.CENTER_VERTICAL));
+    strip.addView(right, new FrameLayout.LayoutParams(dp(32), dp(44), Gravity.RIGHT | Gravity.CENTER_VERTICAL));
+    Runnable sync = () -> {
+      left.setVisibility(scroller.canScrollHorizontally(-1) ? View.VISIBLE : View.INVISIBLE);
+      right.setVisibility(scroller.canScrollHorizontally(1) ? View.VISIBLE : View.INVISIBLE);
+    };
+    left.setVisibility(View.INVISIBLE);
+    right.setVisibility(View.INVISIBLE);
+    scroller.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+      if (scroller.isAttachedToWindow()) libraryTabsScrollX = x;
+      sync.run();
+    });
+    final int savedX = libraryTabsScrollX;
+    scroller.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, or, ob) -> sync.run());
+    tabs.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, or, ob) -> sync.run());
+    scroller.post(() -> {
+      if (!scroller.isAttachedToWindow()) return;
+      if (savedX > 0) scroller.scrollTo(savedX, 0);
+      sync.run();
+    });
+    return strip;
+  }
+
+  private TextView tabScrollChevron(HorizontalScrollView scroller, int direction) {
+    TextView arrow = txt(direction < 0 ? "‹" : "›", 21, accent);
+    arrow.setGravity(Gravity.CENTER);
+    GradientDrawable pill = round(bg, 11);
+    pill.setStroke(dp(1), line);
+    arrow.setBackground(pill);
+    arrow.setContentDescription(direction < 0
+        ? "Show more library categories to the left" : "Show more library categories to the right");
+    arrow.setFocusable(true);
+    arrow.setOnClickListener(v ->
+        scroller.smoothScrollBy(direction * Math.max(dp(80), scroller.getWidth() / 2), 0));
+    arrow.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+      @Override public void onInitializeAccessibilityNodeInfo(View host,
+          android.view.accessibility.AccessibilityNodeInfo info) {
+        super.onInitializeAccessibilityNodeInfo(host, info);
+        info.setClassName(Button.class.getName());
+      }
+    });
+    return arrow;
+  }
+
   void showLibrary() {
     base("library");
     header("Fooyang", false);
@@ -466,7 +516,7 @@ public final class FooyangActivity extends Activity {
       space(tabs, 6);
     }
     h.addView(tabs);
-    add(root, h, -1, 46);
+    add(root, libraryTabScroller(h, tabs), -1, 46);
     space(root, 6);
     LinearLayout searchRow = row();
     searchBox = new EditText(this);
