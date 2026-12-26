@@ -1,32 +1,112 @@
-name: Import reviewed v0.1.11 source
-on: workflow_dispatch
-permissions:
-  contents: read
+name: Draft upstream Android review
+on:
+  schedule:
+    - cron: '53 13 * * 1'
+  workflow_dispatch:
+permissions: {}
+concurrency: upstream-mobile-draft-review
 jobs:
-  import:
+  check:
     if: github.repository == 'EbonyWolf200/fooyang' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    outputs:
+      review: ${{ steps.scan.outputs.review }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: scan
+        name: Check stable upstream without running upstream code
+        shell: bash
+        run: |
+          set -euo pipefail
+          export REPORT="$RUNNER_TEMP/upstream-review.json"
+          python3 tools/check-upstream.py --output "$REPORT"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          r = json.loads(Path(os.environ['REPORT']).read_text())
+          known = {'src/core/engine/output/postprocessor/replaygainprocessor.cpp', 'src/core/playback/playbackorder.cpp', 'src/core/scripting/functions/stringfuncs.cpp'}
+          base, commit, tag = (r[k] for k in ('baselineCommit','upstreamCommit','upstreamTag'))
+          if not all(isinstance(x, str) and re.fullmatch(r'[0-9a-f]{40}', x) for x in (base, commit)):
+              raise SystemExit('Invalid upstream commit ID')
+          if not isinstance(tag, str) or not re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]{1,40})?', tag):
+              raise SystemExit('Invalid upstream tag')
+          direct = {}
+          for item in r['directPortsToReview']:
+              path, status = item['path'], item['status']
+              if path not in known or path in direct or status not in {'A','D','M','T'}:
+                  raise SystemExit('Invalid tracked file')
+              direct[path] = status
+          if commit == 'c7596b2ac1f511df8411b7d7026e2582b455732d' and set(direct) == {'src/core/playback/playbackorder.cpp'}:
+              print('Already reviewed: desktop grouped playback changed; ordinary shuffle is unchanged.')
+          elif base == commit or not direct:
+              print('No unreviewed direct Android candidate.')
+          else:
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+                  print('review=' + json.dumps(dict(base=base,commit=commit,tag=tag,direct=direct),separators=(',',':')),file=f)
+          PY
+  draft:
+    needs: check
+    if: needs.check.outputs.review != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Verify source and update repository
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Open or reuse a documentation-only draft
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW: ${{ needs.check.outputs.review }}
         shell: bash
         run: |
           set -euo pipefail
-          dir=$(mktemp -d)
-          asset=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft and .name == "Fooyang v0.1.11 Alpha") | .assets[] | select(.name == "fooyang-v0.1.11-alpha-source.zip") | .id')
-          [[ "$asset" =~ ^[0-9]+$ ]]
-          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "$dir/source.zip"
-          printf '%s  %s\n' '9256244df079246ff74fce147143ffbe5d3e16e72c7bc790b0550d4b8c1edf9e' "$dir/source.zip" | sha256sum --check
-          unzip -q "$dir/source.zip" -d "$dir/files"
-          for path in src res tests tools artwork AndroidManifest.xml README.md LICENSE build.sh test.sh AUTOMATION.md .gitignore; do
-            cp -a "$dir/files/$path" .
-            git add -- "$path"
-          done
-          git diff --cached --check
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Update Fooyang source to v0.1.11 Alpha'
-          git push origin HEAD:refs/heads/main
+          [[ "$GITHUB_REPOSITORY" == 'EbonyWolf200/fooyang' ]]
+          mkdir -p docs/upstream-reviews
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          r = json.loads(os.environ['REVIEW'])
+          base, commit, tag = (r[k] for k in ('base','commit','tag'))
+          assert all(re.fullmatch(r'[0-9a-f]{40}', x) for x in (base, commit))
+          assert base != commit and re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]{1,40})?', tag)
+          plan = {
+              'src/core/engine/output/postprocessor/replaygainprocessor.cpp': ('FooyinLogic.java and PlaybackService.java', 'Run tagged/untagged, shuffled/album gain, peak clipping and preload transitions.'),
+              'src/core/playback/playbackorder.cpp': ('FooyinLogic.java, PlaybackService.java and FooyangActivity.java', 'Test seeded shuffle, Play Next, removal, repeat, and restored queue order.'),
+              'src/core/scripting/functions/stringfuncs.cpp': ('FooyinLogic.java and FooyangActivity.java', 'Test nested expressions, missing fields, and unsupported-function fallback.'),
+          }
+          assert r['direct'] and all(p in plan and s in {'A','D','M','T'} for p,s in r['direct'].items())
+          lines = [f'# Upstream fooyin {tag}', '', 'Review-only draft. No Android code has changed.', '', f'[Compare exact upstream commits](https://github.com/fooyin/fooyin/compare/{base}...{commit})', '']
+          for p in sorted(r['direct']):
+              target, tests = plan[p]
+              lines.extend([f'- {p}: review {target} under src/org/fooyin/mobile/.', f'  - {tests}'])
+          lines.extend(['', 'Review the desktop diff, record what applies, add targeted Android tests, and phone-test the signed APK before a separate release.', 'This workflow never approves, merges, signs, or publishes.', ''])
+          Path(f'docs/upstream-reviews/{commit}.md').write_text('\n'.join(lines))
+          Path(os.environ['RUNNER_TEMP'], 'review-commit').write_text(commit)
+          PY
+          commit=$(cat "$RUNNER_TEMP/review-commit")
+          short=$(printf '%.12s' "$commit")
+          branch="automation/upstream-review/$commit"
+          note="docs/upstream-reviews/$commit.md"
+          if [[ -n "$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state all --limit 1 --json number --jq '.[0].number // empty')" ]]; then
+            echo 'Already reviewed or drafted; no duplicate PR.'
+            exit 0
+          fi
+          if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+            [[ "$(git diff --name-status "origin/main...origin/$branch")" == "$(printf 'A\t%s' "$note")" ]]
+            git show "origin/$branch:$note" | cmp - "$note"
+          else
+            git switch -c "$branch"
+            git add -- "$note"
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "docs: review upstream fooyin $short"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --draft --title "Review upstream fooyin $short" --body-file "$note"
