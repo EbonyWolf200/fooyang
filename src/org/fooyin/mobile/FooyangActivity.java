@@ -7,7 +7,6 @@ import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
-import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.*;
 import android.text.*;
@@ -1619,15 +1618,9 @@ public final class FooyangActivity extends Activity {
     }
   }
 
-  String coverKey(Track t) {
-    // Unknown-album tracks should never share a manual cover.
-    return t.album.equals("Unknown album") ? t.uri : t.albumKey();
-  }
+  String coverKey(Track t) { return CoverArt.key(t); }
 
-  File coverFile(String key) {
-    String name = UUID.nameUUIDFromBytes(key.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
-    return new File(getFilesDir(), "cover-" + name + ".jpg");
-  }
+  File coverFile(String key) { return CoverArt.file(this, key); }
 
   void coverMenu() {
     Track t = playback == null ? null : playback.current();
@@ -1658,6 +1651,7 @@ public final class FooyangActivity extends Activity {
   }
 
   void refreshCover(String key) {
+    if (playback != null) playback.refreshArtworkForAlbum(key);
     invalidateThumbs();
     if (screen.equals("library")) refreshRows();
     Track t = playback == null ? null : playback.current();
@@ -1710,47 +1704,8 @@ public final class FooyangActivity extends Activity {
     options.inJustDecodeBounds = false;
   }
 
-  static void sampleFor(BitmapFactory.Options options, int target) {
-    int s = 1;
-    // Keep one axis large enough for a center crop, but cap extreme aspect ratios.
-    while ((Math.min(options.outHeight, options.outWidth) / 2 / s >= target
-            || Math.max(options.outHeight, options.outWidth) / s > target * 3)) s *= 2;
-    options.inSampleSize = s;
-    options.inJustDecodeBounds = false;
-  }
-
-  Bitmap embeddedArt(Track t, int target) {
-    try (MediaMetadataRetriever reader = new MediaMetadataRetriever()) {
-      reader.setDataSource(this, t.contentUri());
-      byte[] data = reader.getEmbeddedPicture();
-      if (data != null) {
-        BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inJustDecodeBounds = true;
-        BitmapFactory.decodeByteArray(data, 0, data.length, options);
-        sampleFor(options, target);
-        return BitmapFactory.decodeByteArray(data, 0, data.length, options);
-      }
-    } catch (Exception ignored) {}
-    return null;
-  }
-
-  Bitmap singleCover(Track t, int target) {
-    try {
-      File override = coverFile(coverKey(t));
-      if (override.isFile()) {
-        BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inJustDecodeBounds = true;
-        BitmapFactory.decodeFile(override.getAbsolutePath(), options);
-        sampleFor(options, target);
-        Bitmap decoded = BitmapFactory.decodeFile(override.getAbsolutePath(), options);
-        if (decoded != null) return decoded;
-      }
-      Bitmap embedded = embeddedArt(t, target);
-      if (embedded != null) return embedded;
-      if ("media".equals(t.contentUri().getAuthority()))
-        return getContentResolver().loadThumbnail(t.contentUri(), new android.util.Size(target, target), null);
-    } catch (Exception ignored) {}
-    return null;
+  Bitmap singleCover(Track track, int target) {
+    return CoverArt.single(this, track, target);
   }
 
   void loadArt(Track t, int request) {

@@ -197,8 +197,22 @@ public final class LogicTest {
     check(ReversePcm.positionMs(4000, 48_000, 48_000) == 3000, "position follows output frames");
     check(ReversePcm.floatToShort(1) == 32767 && ReversePcm.floatToShort(-1) == -32768,
         "float to PCM saturates");
+    ArtworkRequest covers = new ArtworkRequest();
+    long firstCover = covers.begin("track-a");
+    check(covers.accepts("track-a", firstCover) && !covers.needsLoad("track-a"), "current artwork request");
+    long switchedCover = covers.begin("track-b");
+    check(!covers.accepts("track-a", firstCover) && covers.accepts("track-b", switchedCover),
+        "late old track's artwork is ignored");
+    long refreshedCover = covers.begin("track-b");
+    check(!covers.accepts("track-b", switchedCover) && covers.accepts("track-b", refreshedCover),
+        "custom cover replaces pending automatic artwork");
+    covers.begin(null);
+    check(!covers.accepts("track-b", refreshedCover), "clearing playback drops pending artwork");
+    check(ArtworkRequest.scaleEdge(1200, 1200, 320) == 320
+        && ArtworkRequest.scaleEdge(600, 1200, 320) == 160
+        && ArtworkRequest.scaleEdge(24, 24, 320) == 24, "artwork size bound and aspect ratio");
     System.out.println(
         "PASS: format, nested format, replace, ReplayGain source/clip/order, shuffle order, update validation, loudness and sample peak, FLAC"
-            + " and ID3 tag parsing, LRC synchronization, continuous seek, reversed PCM");
+            + " and ID3 tag parsing, LRC synchronization, continuous seek, reversed PCM, artwork request ordering");
   }
 }

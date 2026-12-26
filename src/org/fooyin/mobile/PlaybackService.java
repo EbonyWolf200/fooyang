@@ -2,6 +2,7 @@ package org.fooyin.mobile;
 
 import android.app.*;
 import android.content.*;
+import android.graphics.Bitmap;
 import android.media.*;
 import android.media.audiofx.Equalizer;
 import android.media.session.*;
@@ -71,6 +72,13 @@ public final class PlaybackService extends Service {
   String autoUri = "";
   int autoGeneration;
   final ExecutorService io = Executors.newSingleThreadExecutor();
+  private static final int SYSTEM_ART_SIZE = 320;
+  private final ExecutorService artworkWorker = Executors.newSingleThreadExecutor();
+  private final ArtworkRequest artworkRequest = new ArtworkRequest();
+  private Future<?> artworkTask;
+  private Bitmap mediaArtwork;
+  private boolean destroyed;
+
   final Map<String, FooyinLogic.Gain> tagCache = new HashMap<>();
   FooyinLogic.Gain currentTags = new FooyinLogic.Gain();
   double gainScale = 1;
@@ -982,10 +990,60 @@ public final class PlaybackService extends Service {
         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
   }
 
+  void refreshArtworkForAlbum(String key) {
+    Track item = current();
+    if (item != null && CoverArt.key(item).equals(key)) {
+      synchronizeArtwork(item, true);
+      changed();
+    }
+  }
+
+  private void synchronizeArtwork(Track item, boolean force) {
+    String uri = item == null ? null : item.uri;
+    if (!force && !artworkRequest.needsLoad(uri)) return;
+    final long request = artworkRequest.begin(uri);
+    if (artworkTask != null) artworkTask.cancel(true);
+    mediaArtwork = null;
+    if (item == null || destroyed) return;
+
+    ArrayList<Track> candidates = new ArrayList<>();
+    if (!item.album.equals("Unknown album")) {
+      HashSet<String> seen = new HashSet<>();
+      seen.add(item.uri);
+      for (Track queued : queue) {
+        if (candidates.size() >= 4) break;
+        if (queued.albumKey().equals(item.albumKey()) && seen.add(queued.uri)) candidates.add(queued);
+      }
+    }
+    artworkTask = artworkWorker.submit(() -> {
+      Bitmap cover = CoverArt.single(this, item, SYSTEM_ART_SIZE);
+      for (Track other : candidates) {
+        if (cover != null || Thread.currentThread().isInterrupted()) break;
+        cover = CoverArt.single(this, other, SYSTEM_ART_SIZE);
+      }
+      if (cover == null && !Thread.currentThread().isInterrupted())
+        cover = CoverArt.mediaAlbum(this, item, SYSTEM_ART_SIZE);
+      if (Thread.currentThread().isInterrupted()) return;
+      final Bitmap result;
+      try { result = CoverArt.bounded(cover, SYSTEM_ART_SIZE); }
+      catch (RuntimeException e) { return; }
+      if (result == null) return;
+      handler.post(() -> {
+        Track now = current();
+        if (!destroyed && now != null && now.uri.equals(uri) && artworkRequest.accepts(uri, request)) {
+          mediaArtwork = result;
+          changed();
+        }
+      });
+    });
+  }
+
   Notification notification() {
     Track t = current();
+    synchronizeArtwork(t, false);
     return new Notification.Builder(this, "playback")
         .setSmallIcon(org.fooyin.mobile.unofficial.R.drawable.ic_wolf_mono)
+        .setLargeIcon(mediaArtwork)
         .setContentTitle(t == null ? "Fooyang" : t.title)
         .setContentText(t == null ? "Nothing playing" : t.artist)
         .setContentIntent(open())
@@ -1032,6 +1090,7 @@ public final class PlaybackService extends Service {
 
   private void updateSession() {
     Track t = current();
+    synchronizeArtwork(t, false);
     MediaMetadata.Builder metadata = new MediaMetadata.Builder();
     if (t != null)
       metadata
@@ -1039,6 +1098,10 @@ public final class PlaybackService extends Service {
           .putString(MediaMetadata.METADATA_KEY_ARTIST, t.artist)
           .putString(MediaMetadata.METADATA_KEY_ALBUM, t.album)
           .putLong(MediaMetadata.METADATA_KEY_DURATION, duration());
+    if (t != null && mediaArtwork != null) {
+      metadata.putBitmap(MediaMetadata.METADATA_KEY_ART, mediaArtwork);
+      metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, mediaArtwork);
+    }
     session.setMetadata(metadata.build());
     int state =
         loading
@@ -1079,6 +1142,10 @@ public final class PlaybackService extends Service {
 
   @Override
   public void onDestroy() {
+    destroyed = true;
+    if (artworkTask != null) artworkTask.cancel(true);
+    artworkWorker.shutdownNow();
+    mediaArtwork = null;
     savePosition();
     handler.removeCallbacksAndMessages(null);
     cancelAutoScan();
