@@ -1,4 +1,4 @@
-# Fooyang — Android music player (0.1.13 Alpha)
+# Fooyang — Android music player (0.1.14 Alpha)
 
 The unofficial fooyin mobile companion.
 
@@ -50,6 +50,19 @@ and device equalizer are newly written against the Android platform SDK.
 - Background playback, Dolby/device DSP, USB devices, actual codec playback,
   and touch layout have not been device-tested. This is an alpha, not a
   production release.
+
+## Alpha 0.1.14
+
+- **Allow volume boost** defaults on in ReplayGain. On supported Android output
+  sessions, positive gain is a fixed level adjustment, without compression or
+  limiting. Use it off for attenuation only. With clipping protection on,
+  missing peak data prevents a boost.
+- **Scan true peaks (slower)** is optional; sample peaks remain the default.
+  Select it and run ReplayGain **Scan… → Music library** for true-peak
+  measurements of existing tracks. The two scan caches are separate.
+  True-peak mode reserves 1 dB of headroom when clipping protection is enabled.
+  Neither mode guarantees against clipping introduced by downstream EQ or
+  another processor. Tracks and tags are never rewritten.
 
 ## Alpha 0.1.13
 
@@ -185,7 +198,7 @@ export ECJ_JAR=/path/to/ecj-3.39.0.jar
 ./build.sh
 ```
 
-The script creates build/fooyang-v0.1.13-alpha.apk. By default, it creates
+The script creates build/fooyang-v0.1.14-alpha.apk. By default, it creates
 a local development key if none exists. The signing key is intentionally
 excluded from this source archive. Keep a signing key private. Android will
 not install a later build with a different signing certificate as an update.

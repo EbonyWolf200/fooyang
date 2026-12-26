@@ -13,6 +13,7 @@ final class FooyinLogic {
   static final class Gain {
     Double trackGain, albumGain, trackPeak, albumPeak;
 
+    boolean trackPeakScannedTrue;
     boolean tagged() {
       return trackGain != null || albumGain != null;
     }
@@ -41,15 +42,33 @@ final class FooyinLogic {
       boolean prevent,
       double rgPreamp,
       double nonRgPreamp) {
+    return gain(tags, mode, shuffle, apply, prevent, rgPreamp, nonRgPreamp, true, false);
+  }
+
+  static double gain(
+      Gain tags, String mode, boolean shuffle, boolean apply, boolean prevent,
+      double rgPreamp, double nonRgPreamp, boolean boost, boolean truePeakMode) {
     if (mode.equals("Off") || (!apply && !prevent)) return 1;
     boolean preferTrack = mode.equals("Track") || (mode.equals("Playback order") && shuffle);
-    Double source =
-        preferTrack ? first(tags.trackGain, tags.albumGain) : first(tags.albumGain, tags.trackGain);
-    Double peak =
-        preferTrack ? first(tags.trackPeak, tags.albumPeak) : first(tags.albumPeak, tags.trackPeak);
+    // Keep the peak paired with the gain source. If album gain is missing
+    // and we fall back to track gain, its measured peak is the primary cap.
+    boolean track = preferTrack ? tags.trackGain != null || tags.albumGain == null
+                                : tags.albumGain == null && tags.trackGain != null;
+    Double source = track ? tags.trackGain : tags.albumGain;
+    Double peak = track ? first(tags.trackPeak, tags.albumPeak) : first(tags.albumPeak, tags.trackPeak);
+    // A measured true peak may exceed an embedded album sample peak.
+    if (tags.trackPeakScannedTrue && tags.trackPeak != null)
+      peak = peak == null ? tags.trackPeak : Double.valueOf(Math.max(peak, tags.trackPeak));
     double db = apply ? (source == null ? nonRgPreamp : source + rgPreamp) : 0;
-    double scale = Math.pow(10, db / 20);
-    if (prevent && peak != null && peak > 0 && scale * peak > 1) scale = 1 / peak;
+    if (!Double.isFinite(db)) db = 0;
+    // Limit absurd positive values from malformed or untrusted metadata.
+    double scale = Math.pow(10, Math.max(-120, Math.min(boost ? 24 : 0, db)) / 20);
+    if (prevent) {
+      if (peak != null && Double.isFinite(peak) && peak > 0) {
+        double ceiling = truePeakMode ? 0.8912509381337456 : 1; // −1 dB headroom
+        scale = Math.min(scale, ceiling / peak);
+      } else scale = Math.min(scale, 1);
+    }
     return scale;
   }
 

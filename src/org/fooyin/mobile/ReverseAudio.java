@@ -37,7 +37,7 @@ final class ReverseAudio {
     this.context = context.getApplicationContext();
     this.track = track;
     this.startMs = this.positionMs = Math.max(0, startMs);
-    this.volume = Math.max(0, Math.min(1, volume));
+    this.volume = Math.max(0, volume);
     this.rateScale = Math.max(.75f, Math.min(1.5f, rateScale));
     thread = new Thread(this::play, "fooyang-reverse-output");
     thread.setDaemon(true);
@@ -50,11 +50,11 @@ final class ReverseAudio {
   boolean started() { return started; }
 
   void setVolume(float volume) {
-    this.volume = Math.max(0, Math.min(1, volume));
+    this.volume = Math.max(0, volume);
     AudioTrack speaker = output;
     if (speaker != null && !stopped) {
       try {
-        speaker.setVolume(this.volume);
+        speaker.setVolume(Math.min(1f, this.volume));
         if (stopped) speaker.setVolume(0f);
       } catch (RuntimeException ignored) {}
     }
@@ -91,7 +91,7 @@ final class ReverseAudio {
         try { speaker.setPlaybackRate(Math.round(chunk.rate * rateScale)); }
         catch (RuntimeException ignored) { /* device keeps its default rate */ }
       }
-      speaker.setVolume(volume);
+      speaker.setVolume(Math.min(1f, volume));
       output = speaker;
       // A concurrent stop after publication mutes the output before any late play().
       checkRunning();
@@ -176,10 +176,23 @@ final class ReverseAudio {
     int at = 0;
     long lastWrite = SystemClock.elapsedRealtime();
     int maxWrite = Math.max(1, chunk.rate / 20) * chunk.channels;
+    short[] boosted = null;
     while (at < chunk.samples.length) {
       checkRunning();
-      int result = speaker.write(chunk.samples, at, Math.min(maxWrite, chunk.samples.length - at),
-          AudioTrack.WRITE_NON_BLOCKING);
+      int length = Math.min(maxWrite, chunk.samples.length - at);
+      float gain = volume;
+      short[] data = chunk.samples;
+      int offset = at;
+      if (gain > 1) {
+        if (boosted == null) boosted = new short[maxWrite];
+        for (int i = 0; i < length; i++) {
+          int amplitude = Math.round(chunk.samples[at + i] * gain);
+          boosted[i] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, amplitude));
+        }
+        data = boosted;
+        offset = 0;
+      }
+      int result = speaker.write(data, offset, length, AudioTrack.WRITE_NON_BLOCKING);
       if (result < 0) throw new IOException("Reverse audio output stopped");
       at += result;
       updatePosition(speaker, chunk.rate);

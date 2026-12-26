@@ -12,10 +12,14 @@ final class LoudnessMeter {
   private int count, hopIndex;
   private double sum;
   double peak;
+  private final TruePeakMeter truePeak;
 
-  LoudnessMeter(int rate, int channels) {
+  LoudnessMeter(int rate, int channels) { this(rate, channels, false); }
+
+  LoudnessMeter(int rate, int channels, boolean truePeakMode) {
     if (rate < 8000 || rate > 384000 || channels < 1 || channels > 2)
       throw new IllegalArgumentException("Unsupported PCM format");
+    truePeak = truePeakMode ? new TruePeakMeter(rate, channels) : null;
     hop = (int) Math.round(rate / 10.0);
     shelf = new Biquad[channels];
     highpass = new Biquad[channels];
@@ -41,6 +45,7 @@ final class LoudnessMeter {
   }
 
   void frame(double left, double right) {
+    if (truePeak != null) truePeak.frame(left, right);
     sum += channel(left, 0);
     if (shelf.length == 2) sum += channel(right, 1);
     if (++count != hop) return;
@@ -50,6 +55,8 @@ final class LoudnessMeter {
     count = 0;
     sum = 0;
   }
+
+  double measuredPeak() { return truePeak == null ? peak : truePeak.finish(); }
 
   double lufs() {
     if (blocks.isEmpty()) {

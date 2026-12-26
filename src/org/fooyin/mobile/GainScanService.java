@@ -28,12 +28,14 @@ public final class GainScanService extends Service {
   static final class Job {
     final int id;
     final int total;
+    final boolean truePeak;
     volatile int done, scanned, existing, failed;
     volatile String track = "", outcome = "";
 
-    Job(int id, int total) {
+    Job(int id, int total, boolean truePeak) {
       this.id = id;
       this.total = total;
+      this.truePeak = truePeak;
     }
 
     boolean running() { return outcome.isEmpty(); }
@@ -57,7 +59,7 @@ public final class GainScanService extends Service {
   static Job begin(Context context, List<Track> tracks) {
     if (latest != null && latest.running()) return latest;
     if (tracks.isEmpty()) return null;
-    latest = new Job(++nextId, tracks.size());
+    latest = new Job(++nextId, tracks.size(), new GainScanner(context).truePeaks());
     // Hand off in-process, not via an Intent sized by the music library.
     pending = tracks;
     try {
@@ -124,10 +126,10 @@ public final class GainScanService extends Service {
       for (Track track : tracks) {
         if (Thread.currentThread().isInterrupted()) throw new CancellationException();
         target.track = track.title;
-        if (scanner.measured(track)) {
+        if (scanner.measured(track, target.truePeak)) {
           target.existing++;
         } else {
-          int result = scanner.scan(track, TagReader.read(this, track));
+          int result = scanner.scan(track, TagReader.read(this, track), target.truePeak);
           if (result == GainScanner.SCANNED) target.scanned++;
           else if (result == GainScanner.EXISTING) target.existing++;
           else target.failed++;
@@ -156,7 +158,7 @@ public final class GainScanService extends Service {
         .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
     Notification.Builder b = new Notification.Builder(this, CHANNEL)
         .setSmallIcon(android.R.drawable.ic_popup_sync)
-        .setContentTitle(ended ? target.outcome : "Scanning ReplayGain")
+        .setContentTitle(ended ? target.outcome : (target.truePeak ? "Scanning ReplayGain true peaks" : "Scanning ReplayGain"))
         .setContentIntent(PendingIntent.getActivity(this, NOTICE, open, PENDING_FLAGS))
         .setOnlyAlertOnce(true)
         .setVisibility(Notification.VISIBILITY_PRIVATE)

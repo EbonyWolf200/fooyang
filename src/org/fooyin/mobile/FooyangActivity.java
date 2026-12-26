@@ -1623,13 +1623,13 @@ public final class FooyangActivity extends Activity {
                       + String.format(
                           Locale.ROOT,
                           "%+.1f dB",
-                          20 * Math.log10(Math.max(.00001, Math.min(1, playback.gainScale))))
-                      + (playback.currentTags.trackGain == null && playback.scanner.measured(t)
+                          20 * Math.log10(Math.max(.00001, playback.gainScale)))
+                      + (playback.currentTags.trackGain == null && playback.effectiveTags().trackGain != null
                           && (r.equals("Track") || (r.equals("Playback order") && playback.shuffle)
                               || playback.currentTags.albumGain == null)
                           ? " • scanned track gain"
                           : playback.effectiveTags().tagged() ? "" : " • no gain tag")
-                      + (playback.gainScale > 1 ? " (boost limited)" : ""));
+                      + (playback.boostUnavailable ? " • boost unavailable on this output" : ""));
       String nextArt = t == null ? "" : t.uri;
       if (!nextArt.equals(loadedArt)) {
         loadedArt = nextArt;
@@ -2303,12 +2303,22 @@ public final class FooyangActivity extends Activity {
         });
     check(
         c,
-        "Prevent clipping using peak tag",
+        "Prevent clipping using peak data",
         "rg_clip",
         true,
         () -> {
           if (playback != null) playback.applyGain();
         });
+    check(c, "Allow volume boost", "rg_boost", true, () -> {
+      if (playback != null) playback.applyGain();
+    });
+    check(c, "Scan true peaks (slower)", "rg_true_peak", false, () -> {
+      if (playback != null) {
+        playback.cancelAutoScan();
+        playback.applyGain();
+        playback.refreshAutoScan();
+      }
+    });
     gainSlider(c, "Preamp for tagged tracks", "rg_preamp");
     gainSlider(c, "Preamp for untagged tracks", "rg_untagged");
     check(c, "Auto-scan tracks missing gain", "rg_auto", false, () -> {
@@ -2317,8 +2327,10 @@ public final class FooyangActivity extends Activity {
     add(
         c,
         txt(
-            "Scan results are stored in this app. Existing track tags take priority. "
-                + "Scanning measures track gain only; playback cannot boost above original volume.",
+            "Boost is a fixed gain, not compression. With clipping protection on, "
+                + "a boost needs peak data. True peak scans use more battery and reserve "
+                + "1 dB of headroom. Run Scan… to measure true peaks for existing tracks. "
+                + "File tags are not changed.",
             12,
             muted),
         -1,
@@ -2399,7 +2411,8 @@ public final class FooyangActivity extends Activity {
         : "Hide this window and keep listening. Reopen ReplayGain → Scan… to stop.",
         12, muted);
     add(content, hint, -1, -2);
-    AlertDialog dialog = dialogBuilder().setTitle("Scanning ReplayGain").setView(content)
+    AlertDialog dialog = dialogBuilder().setTitle(job.truePeak ? "Scanning ReplayGain true peaks" : "Scanning ReplayGain")
+        .setView(content)
         .setNegativeButton("Hide", null)
         .setPositiveButton("Stop", null)
         .create();

@@ -27,6 +27,9 @@ public final class PlaybackService extends Service {
   boolean shuffle = false;
   int repeat = 0;
   MediaPlayer player, preloaded;
+  SessionBoost gainEffect = new SessionBoost(), preloadGainEffect = new SessionBoost();
+  Equalizer preloadEq;
+  boolean separatePreload, boostUnavailable;
   private HeldTransport heldTransport;
 
   static final class HeldTransport {
@@ -281,7 +284,7 @@ public final class PlaybackService extends Service {
       if (direction < 0 && held.target > 0) {
         cancelAutoScan();
         try {
-          held.reverse = new ReverseAudio(this, held.track, held.target, volume(effectiveTags()), held.speed);
+          held.reverse = new ReverseAudio(this, held.track, held.target, (float) gainScale, held.speed);
           held.reverse.start();
         } catch (RuntimeException e) {
           if (held.reverse != null) held.reverse.stop();
@@ -699,6 +702,15 @@ public final class PlaybackService extends Service {
       MediaPlayer old = player;
       player = preloaded;
       preloaded = null;
+      if (separatePreload) {
+        gainEffect.release();
+        gainEffect = preloadGainEffect;
+        preloadGainEffect = new SessionBoost();
+        if (eq != null) eq.release();
+        eq = preloadEq;
+        preloadEq = null;
+      }
+      separatePreload = false;
       preloadedIndex = -1;
       preloadReady = false;
       old.release();
@@ -707,7 +719,6 @@ public final class PlaybackService extends Service {
       prepared = true;
       loading = false;
       currentTags = tagCache.getOrDefault(current().uri, new FooyinLogic.Gain());
-      setupEq();
       applyGain();
       player.setOnCompletionListener(this::completed);
       MediaPlayer now = player;
@@ -740,6 +751,13 @@ public final class PlaybackService extends Service {
         player.setNextMediaPlayer(null);
       } catch (Exception ignored) {
       }
+    preloadGainEffect.release();
+    preloadGainEffect = new SessionBoost();
+    if (preloadEq != null) {
+      try { preloadEq.release(); } catch (RuntimeException ignored) {}
+      preloadEq = null;
+    }
+    separatePreload = false;
     if (preloaded != null) {
       try {
         preloaded.release();
@@ -767,13 +785,20 @@ public final class PlaybackService extends Service {
       preloaded = p;
       preloadedIndex = n;
       p.setAudioAttributes(attrs());
-      p.setAudioSessionId(player.getAudioSessionId());
+      separatePreload = wantsBoostSession();
+      // A positive-gain insert affects the entire audio session. Do not let
+      // a preloaded song's gain reach the current player or vice versa.
+      if (!separatePreload) p.setAudioSessionId(player.getAudioSessionId());
       p.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
       p.setDataSource(this, t.contentUri());
       p.setOnPreparedListener(
           q -> {
             if (preloaded != q || player == null || !prepared) return;
             preloadReady = true;
+            if (separatePreload) {
+              preloadEq = createEq(q);
+              setEqBands(preloadEq);
+            }
             applyPreloadGain();
             try {
               player.setNextMediaPlayer(q);
@@ -810,8 +835,10 @@ public final class PlaybackService extends Service {
   void applyPreloadGain() {
     if (preloaded != null && preloadReady && preloadedIndex >= 0 && preloadedIndex < queue.size()) {
       Track t = queue.get(preloadedIndex);
-      float vol = volume(scanner.effective(t, tagCache.getOrDefault(t.uri, new FooyinLogic.Gain())));
+      double target = scale(scanner.effective(t, tagCache.getOrDefault(t.uri, new FooyinLogic.Gain())));
       try {
+        if (separatePreload) preloadGainEffect.apply(preloaded.getAudioSessionId(), target);
+        float vol = (float) Math.min(1, target);
         preloaded.setVolume(vol, vol);
       } catch (Exception ignored) {
       }
@@ -823,6 +850,9 @@ public final class PlaybackService extends Service {
     heldTransport = null;
     if (held != null && held.reverse != null) held.reverse.stop();
     detachPreload();
+    gainEffect.release();
+    gainEffect = new SessionBoost();
+    boostUnavailable = false;
     if (eq != null) {
       try {
         eq.release();
@@ -854,23 +884,25 @@ public final class PlaybackService extends Service {
       cancelAutoScan();
       return;
     }
-    if (autoUri.equals(t.uri)) return;
+    boolean truePeak = scanner.truePeaks();
+    String scanKey = t.uri + "\u001f" + truePeak;
+    if (autoUri.equals(scanKey)) return;
     if (autoJob != null) cancelAutoScan();
-    if (!isPlaying() || autoWorker.isShutdown() || autoFailed.contains(t.uri)) return;
+    if (!isPlaying() || autoWorker.isShutdown() || autoFailed.contains(scanKey)) return;
     FooyinLogic.Gain embedded = tagCache.get(t.uri);
-    if (embedded == null || embedded.trackGain != null || scanner.measured(t)) return;
+    if (embedded == null || !scanner.needsScan(t, embedded, truePeak)) return;
     int generation = ++autoGeneration;
-    autoUri = t.uri;
+    autoUri = scanKey;
     autoJob = autoWorker.submit(() -> {
       android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
       int result;
-      try { result = scanner.scan(t, embedded); }
+      try { result = scanner.scan(t, embedded, truePeak); }
       catch (CancellationException e) { return; }
       handler.post(() -> {
         if (generation != autoGeneration) return;
         autoJob = null;
         autoUri = "";
-        if (result == GainScanner.UNAVAILABLE) autoFailed.add(t.uri);
+        if (result == GainScanner.UNAVAILABLE) autoFailed.add(scanKey);
         applyGain();
         changed();
       });
@@ -882,16 +914,30 @@ public final class PlaybackService extends Service {
   }
 
   void applyGain() {
-    FooyinLogic.Gain effective = effectiveTags();
-    gainScale = scale(effective);
-    float v = volume(effective);
-    HeldTransport held = heldTransport;
-    if (held != null && held.reverse != null) held.reverse.setVolume(v);
+    double requested = scale(effectiveTags());
+    gainScale = Math.min(1, requested);
+    boostUnavailable = false;
+    if (preloaded != null && separatePreload != wantsBoostSession()) rebuildPreload();
     try {
-      if (player != null) player.setVolume(v, v);
-    } catch (Exception ignored) {
-    }
+      if (player != null) {
+        if (prepared) {
+          boolean supported = gainEffect.apply(player.getAudioSessionId(), requested);
+          boostUnavailable = requested > 1 && !supported;
+          if (supported) gainScale = requested;
+        }
+        float volume = (float) Math.min(1, requested);
+        player.setVolume(volume, volume);
+      }
+    } catch (RuntimeException ignored) {}
+    HeldTransport held = heldTransport;
+    if (held != null && held.reverse != null) held.reverse.setVolume((float) gainScale);
     applyPreloadGain();
+  }
+
+  private boolean wantsBoostSession() {
+    return !store.prefs.getString("rg_mode", "Off").equals("Off")
+        && store.prefs.getBoolean("rg_apply", true)
+        && store.prefs.getBoolean("rg_boost", true);
   }
 
   private double scale(FooyinLogic.Gain tags) {
@@ -902,21 +948,20 @@ public final class PlaybackService extends Service {
         store.prefs.getBoolean("rg_apply", true),
         store.prefs.getBoolean("rg_clip", true),
         store.prefs.getFloat("rg_preamp", 0),
-        store.prefs.getFloat("rg_untagged", 0));
+        store.prefs.getFloat("rg_untagged", 0),
+        store.prefs.getBoolean("rg_boost", true),
+        scanner.truePeaks());
   }
 
-  private float volume(FooyinLogic.Gain tags) {
-    return (float) Math.max(0, Math.min(1, scale(tags)));
+  private Equalizer createEq(MediaPlayer source) {
+    try { return new Equalizer(0, source.getAudioSessionId()); }
+    catch (RuntimeException unavailable) { return null; }
   }
 
   private void setupEq() {
-    try {
-      if (eq != null) eq.release();
-      eq = new Equalizer(0, player.getAudioSessionId());
-      applyEq();
-    } catch (Exception e) {
-      eq = null;
-    }
+    if (eq != null) eq.release();
+    eq = createEq(player);
+    applyEq();
   }
 
   void setSleep(int minutes) {
@@ -942,17 +987,21 @@ public final class PlaybackService extends Service {
   }
 
   void applyEq() {
+    setEqBands(eq);
+    setEqBands(preloadEq);
+  }
+
+  private void setEqBands(Equalizer effect) {
     try {
-      if (eq != null) {
-        short[] range = eq.getBandLevelRange();
-        for (short i = 0; i < eq.getNumberOfBands(); i++) {
+      if (effect != null) {
+        short[] range = effect.getBandLevelRange();
+        for (short i = 0; i < effect.getNumberOfBands(); i++) {
           int level = store.prefs.getInt("eq_" + i, 0);
-          eq.setBandLevel(i, (short) Math.max(range[0], Math.min(range[1], level)));
+          effect.setBandLevel(i, (short) Math.max(range[0], Math.min(range[1], level)));
         }
-        eq.setEnabled(store.prefs.getBoolean("eq_enabled", false));
+        effect.setEnabled(store.prefs.getBoolean("eq_enabled", false));
       }
-    } catch (Exception ignored) {
-    }
+    } catch (Exception ignored) {}
   }
 
   private void focusChanged(int change) {

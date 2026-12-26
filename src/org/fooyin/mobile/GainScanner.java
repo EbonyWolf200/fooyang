@@ -13,52 +13,79 @@ final class GainScanner {
   static final int SCANNED = 1, EXISTING = 0, UNAVAILABLE = -1;
   private final Context context;
   private final SharedPreferences measurements;
+  private final SharedPreferences trueMeasurements;
+  private final SharedPreferences prefs;
 
   GainScanner(Context c) {
     context = c.getApplicationContext();
     measurements = context.getSharedPreferences("rg_measurements_v1", Context.MODE_PRIVATE);
+    trueMeasurements = context.getSharedPreferences("rg_true_measurements_v1", Context.MODE_PRIVATE);
+    prefs = new LibraryStore(context).prefs;
   }
 
   void watch(SharedPreferences.OnSharedPreferenceChangeListener listener) {
     measurements.registerOnSharedPreferenceChangeListener(listener);
+    trueMeasurements.registerOnSharedPreferenceChangeListener(listener);
   }
 
   void unwatch(SharedPreferences.OnSharedPreferenceChangeListener listener) {
     measurements.unregisterOnSharedPreferenceChangeListener(listener);
+    trueMeasurements.unregisterOnSharedPreferenceChangeListener(listener);
   }
 
   String key(Track t) {
     return t.uri + "\u001f" + t.duration;
   }
 
-  boolean measured(Track t) {
-    return t != null && measurements.contains(key(t));
+  boolean truePeaks() { return prefs.getBoolean("rg_true_peak", false); }
+
+  private SharedPreferences cache(boolean truePeak) {
+    return truePeak ? trueMeasurements : measurements;
+  }
+
+  boolean measured(Track t, boolean truePeak) {
+    return t != null && cache(truePeak).contains(key(t));
+  }
+
+  boolean needsScan(Track t, FooyinLogic.Gain embedded, boolean truePeak) {
+    return !measured(t, truePeak) && (truePeak || embedded.trackGain == null);
   }
 
   FooyinLogic.Gain effective(Track t, FooyinLogic.Gain embedded) {
-    if (t == null || embedded.trackGain != null) return embedded;
-    String saved = measurements.getString(key(t), "");
-    if (saved.isEmpty()) return embedded;
+    if (t == null) return embedded;
+    boolean truePeak = truePeaks();
+    String key = key(t);
+    String saved = cache(truePeak).getString(key, "");
+    boolean canOverridePeak = truePeak && !saved.isEmpty();
+    if (saved.isEmpty() && truePeak) saved = measurements.getString(key, "");
+    if (saved.isEmpty() || (embedded.trackGain != null && !canOverridePeak)) return embedded;
     try {
       int comma = saved.indexOf(',');
       FooyinLogic.Gain merged = new FooyinLogic.Gain();
-      merged.trackGain = Double.parseDouble(saved.substring(0, comma));
+      merged.trackGain = embedded.trackGain != null ? embedded.trackGain
+          : Double.valueOf(saved.substring(0, comma));
       merged.trackPeak = Double.parseDouble(saved.substring(comma + 1));
+      // Existing album data is retained. A larger per-track true peak is
+      // still respected when the player is using album normalization.
       merged.albumGain = embedded.albumGain;
       merged.albumPeak = embedded.albumPeak;
+      merged.trackPeakScannedTrue = canOverridePeak;
       return merged;
     } catch (RuntimeException e) {
       return embedded;
     }
   }
 
-  int scan(Track t, FooyinLogic.Gain embedded) {
-    if (embedded.trackGain != null || measured(t)) return EXISTING;
+  int scan(Track t, FooyinLogic.Gain embedded, boolean truePeak) {
+    if (!needsScan(t, embedded, truePeak)) return EXISTING;
     try {
-      LoudnessMeter meter = decode(t);
+      LoudnessMeter meter = decode(t, truePeak);
       if (Thread.currentThread().isInterrupted()) throw new CancellationException();
-      if (meter == null || !Double.isFinite(meter.lufs())) return UNAVAILABLE;
-      measurements.edit().putString(key(t), (-18 - meter.lufs()) + "," + meter.peak).apply();
+      if (meter == null) return UNAVAILABLE;
+      double lufs = meter.lufs();
+      if (!Double.isFinite(lufs)) return UNAVAILABLE;
+      double peak = meter.measuredPeak();
+      cache(truePeak).edit().putString(key(t), (-18 - lufs) + "," + peak).apply();
       return SCANNED;
     } catch (CancellationException e) {
       throw e;
@@ -71,7 +98,7 @@ final class GainScanner {
     final int rate, channels, encoding, bytesPerSample;
     final LoudnessMeter meter;
 
-    Pcm(MediaFormat fmt) {
+    Pcm(MediaFormat fmt, boolean truePeak) {
       rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
       channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
       encoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
@@ -83,7 +110,7 @@ final class GainScanner {
         case AudioFormat.ENCODING_PCM_FLOAT: bytesPerSample = 4; break;
         default: throw new IllegalArgumentException("Unsupported PCM encoding");
       }
-      meter = new LoudnessMeter(rate, channels);
+      meter = new LoudnessMeter(rate, channels, truePeak);
     }
 
     void read(ByteBuffer buffer) {
@@ -106,7 +133,7 @@ final class GainScanner {
     }
   }
 
-  private LoudnessMeter decode(Track t) throws IOException {
+  private LoudnessMeter decode(Track t, boolean truePeak) throws IOException {
     MediaExtractor in = new MediaExtractor();
     MediaCodec codec = null;
     try {
@@ -122,7 +149,7 @@ final class GainScanner {
       }
       if (format == null || format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) > 2) return null;
       if ("audio/raw".equals(mime)) {
-        Pcm pcm = new Pcm(format);
+        Pcm pcm = new Pcm(format, truePeak);
         ByteBuffer buffer = ByteBuffer.allocateDirect(65536);
         while (!Thread.currentThread().isInterrupted()) {
           long size = in.getSampleSize();
@@ -166,7 +193,7 @@ final class GainScanner {
         int slot = codec.dequeueOutputBuffer(info, 5000);
         if (slot >= 0) {
           if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-            if (pcm == null) pcm = new Pcm(codec.getOutputFormat(slot));
+            if (pcm == null) pcm = new Pcm(codec.getOutputFormat(slot), truePeak);
             ByteBuffer output = codec.getOutputBuffer(slot);
             if (output == null) return null;
             output.position(info.offset).limit(info.offset + info.size);

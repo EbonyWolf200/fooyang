@@ -62,6 +62,45 @@ public final class LogicTest {
         "shuffle selection");
     near(FooyinLogic.gain(g, "Off", false, true, true, 0, 0), 1, "off");
     near(FooyinLogic.gain(g, "Track", false, true, true, 12, 0), 1 / .99, "clipping");
+    FooyinLogic.Gain quiet = new FooyinLogic.Gain();
+    quiet.trackGain = 6.0;
+    quiet.trackPeak = .35;
+    near(FooyinLogic.gain(quiet, "Track", false, true, true, 0, 0, true, false),
+        Math.pow(10, .3), "quiet tracks receive fixed positive gain");
+    near(FooyinLogic.gain(quiet, "Track", false, true, true, 0, 0, false, false),
+        1, "boost toggle preserves unity");
+    quiet.trackPeak = .6;
+    near(FooyinLogic.gain(quiet, "Track", false, true, true, 0, 0, true, false),
+        1 / .6, "sample peak caps positive gain");
+    quiet.trackPeak = null;
+    near(FooyinLogic.gain(quiet, "Track", false, true, true, 0, 0, true, false),
+        1, "no peak data means no boost with protection");
+    near(FooyinLogic.gain(quiet, "Track", false, true, false, 0, 0, true, false),
+        Math.pow(10, .3), "clipping protection can be disabled");
+    quiet.albumGain = 3.0;
+    quiet.albumPeak = .5;
+    quiet.trackPeak = .93;
+    quiet.trackPeakScannedTrue = true;
+    near(FooyinLogic.gain(quiet, "Album", false, true, true, 0, 0, true, true),
+        Math.pow(10, -.05) / .93, "higher measured true peak protects album mode");
+    near(FooyinLogic.gain(quiet, "Track", false, true, true, 0, 0, false, true),
+        Math.pow(10, -.05) / .93, "attenuation remains with boost disabled");
+    for (int rate : new int[] {44100, 48000, 96000}) {
+      LoudnessMeter sample = new LoudnessMeter(rate, 2);
+      LoudnessMeter truePeak = new LoudnessMeter(rate, 2, true);
+      for (int i = 0; i < rate; i++) {
+        // A synthetic quarter-rate tone peaking halfway between samples.
+        double edge = Math.min(1, Math.min(i, rate - 1 - i) / 180.0);
+        double l = .4 * edge * Math.sin(i * Math.PI / 2 + Math.PI / 4);
+        double r = .99 * edge * Math.sin(i * Math.PI / 2 + Math.PI / 4);
+        sample.frame(l, r);
+        truePeak.frame(l, r);
+      }
+      near(sample.measuredPeak(), .99 / Math.sqrt(2), "sample peak on louder channel");
+      check(Math.abs(truePeak.measuredPeak() - .99) < .003, "true peak recovers intersample amplitude");
+      near(truePeak.lufs(), sample.lufs(), "interpolation never affects loudness result");
+      near(truePeak.measuredPeak(), truePeak.measuredPeak(), "true peak EOF flush is repeatable");
+    }
     ArrayList<Integer> shuffle = FooyinLogic.shuffle(32, 10, new Random(42));
     check(
         shuffle.get(0) == 10 && new HashSet<>(shuffle).size() == 32,
@@ -215,7 +254,7 @@ public final class LogicTest {
         && ArtworkRequest.scaleEdge(600, 1200, 320) == 160
         && ArtworkRequest.scaleEdge(24, 24, 320) == 24, "artwork size bound and aspect ratio");
     System.out.println(
-        "PASS: format, nested format, replace, ReplayGain source/clip/order, shuffle order, update validation, loudness and sample peak, FLAC"
+        "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle order, update validation, loudness and sample peak, FLAC"
             + " and ID3 tag parsing, LRC synchronization, continuous seek, reversed PCM, artwork request ordering");
   }
 }
