@@ -1,0 +1,69 @@
+name: Sync reviewed release source
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing draft release tag, e.g. v0.1.12-alpha
+        required: true
+        type: string
+      source_sha256:
+        description: SHA-256 of the locally reviewed source ZIP attached to the draft
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency: fooyang-manual-source-sync
+jobs:
+  sync:
+    if: github.repository == 'EbonyWolf200/fooyang' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Confirm archive and sync application source without touching workflows
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ inputs.source_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          export STAGE=$(mktemp -d)
+          name="fooyang-$RELEASE_TAG-source.zip"
+          asset=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -sr --arg tag "$RELEASE_TAG" --arg asset "$name" 'add[] | select(.draft and .tag_name == $tag) | .assets[] | select(.name == $asset) | .id')
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "$STAGE/source.zip"
+          printf '%s  %s\n' "$SOURCE_SHA" "$STAGE/source.zip" | sha256sum --check
+          python3 - <<'PY'
+          import os, stat, zipfile, xml.etree.ElementTree as ET
+          from pathlib import Path, PurePosixPath
+          stage = Path(os.environ['STAGE'])
+          allowed = {'src','res','tests','tools','artwork','AndroidManifest.xml','README.md','LICENSE','build.sh','test.sh','AUTOMATION.md','.gitignore'}
+          with zipfile.ZipFile(stage/'source.zip') as z:
+              if sum(x.file_size for x in z.infolist()) > 12 * 1024 * 1024:
+                  raise SystemExit('Unexpected archive size')
+              for member in z.infolist():
+                  path = PurePosixPath(member.filename)
+                  if not path.parts or path.is_absolute() or '..' in path.parts or stat.S_ISLNK(member.external_attr >> 16):
+                      raise SystemExit('Unexpected archive path')
+                  if path.parts[0] in allowed:
+                      z.extract(member, stage/'files')
+          old = ET.parse('AndroidManifest.xml').getroot()
+          new = ET.parse(stage/'files'/'AndroidManifest.xml').getroot()
+          android = '{http://schemas.android.com/apk/res/android}'
+          if (new.attrib['package'] != old.attrib['package'] or
+                  new.attrib[android+'versionName'] != os.environ['RELEASE_TAG'][1:] or
+                  int(new.attrib[android+'versionCode']) <= int(old.attrib[android+'versionCode'])):
+              raise SystemExit('The source version or application ID does not match the requested update')
+          PY
+          for path in src res tests tools artwork AndroidManifest.xml README.md LICENSE build.sh test.sh AUTOMATION.md .gitignore; do
+            cp -a "$STAGE/files/$path" .
+            git add -- "$path"
+          done
+          git diff --cached --check
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Sync reviewed Fooyang source for $RELEASE_TAG"
+          git push origin HEAD:refs/heads/main
