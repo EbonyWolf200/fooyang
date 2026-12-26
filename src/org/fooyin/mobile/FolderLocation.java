@@ -31,15 +31,20 @@ final class FolderLocation {
   static String display(String folder) {
     int marker = folder.indexOf(" / ");
     if (marker < 0) return folder;
-    String path = folder.substring(marker + 3).trim();
+    String path = relative(folder.substring(marker + 3));
+    return path.isEmpty() ? "Storage root" : path;
+  }
+
+  static String relative(String path) {
     // Older MediaStore entries may have only an absolute _data path.
     if (path.startsWith("/storage/emulated/")) path = afterVolume(path, "/storage/emulated/".length());
     else if (path.startsWith("/mnt/media_rw/")) path = afterVolume(path, "/mnt/media_rw/".length());
     else if (path.startsWith("/storage/self/primary/")) path = path.substring("/storage/self/primary/".length());
     else if (path.startsWith("/storage/")) path = afterVolume(path, "/storage/".length());
     else if (path.startsWith("/sdcard/")) path = path.substring("/sdcard/".length());
-    path = path.replaceAll("^/+|/+$", "");
-    return path.isEmpty() ? "Storage root" : path;
+    while (path.startsWith("/")) path = path.substring(1);
+    while (path.endsWith("/")) path = path.substring(0, path.length() - 1);
+    return path;
   }
 
   private static String afterVolume(String path, int start) {

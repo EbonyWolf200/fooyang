@@ -9,6 +9,7 @@ import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
+import android.provider.DocumentsContract;
 import android.text.*;
 import android.util.AtomicFile;
 import android.util.LruCache;
@@ -81,7 +82,8 @@ public final class FooyangActivity extends Activity {
   int artRequest;
   int scanGeneration = 0;
   boolean scanning = false;
-  static final int AUDIO = 31, IMPORT = 32, LYRICS = 33, COVER = 34, AUDIO_RESCAN = 42;
+  static final int AUDIO = 31, IMPORT = 32, LYRICS = 33, COVER = 34, AUDIO_RESCAN = 42,
+      PICK_MUSIC_FOLDER = 43;
   String lyricsFor = "";
   final Runnable tick =
       new Runnable() {
@@ -332,15 +334,17 @@ public final class FooyangActivity extends Activity {
     LibraryScanService.Job job = LibraryScanService.latest();
     if (job == null || job.running() || job == appliedLibraryJob) return false;
     appliedLibraryJob = job;
-    if (job.result != null) {
+    boolean matchesScope = job.scope.equals(store.musicScopeKey());
+    boolean applyResult = job.result != null && matchesScope && !deferredLibraryRefresh;
+    if (applyResult) {
       scanning = false;
       applyLibrary(job.result);
     }
-    if (deferredLibraryRefresh) {
+    if (deferredLibraryRefresh || !matchesScope) {
       deferredLibraryRefresh = false;
       scan();
     } else if (screen.equals("library") || screen.equals("queue")) refreshRows();
-    return job.result != null;
+    return applyResult || scanning;
   }
 
   void scan() {
@@ -358,7 +362,8 @@ public final class FooyangActivity extends Activity {
           try {
             scanned = store.scan();
           } catch (Exception ex) {
-            scanned = store.readTracks("imports");
+            scanned = store.prefs.getBoolean(MusicSources.ONLY, false)
+                ? new ArrayList<>() : store.readTracks("imports");
           }
           final ArrayList<Track> result = scanned;
           runOnUiThread(() -> {
@@ -1087,9 +1092,11 @@ public final class FooyangActivity extends Activity {
               screen.equals("queue") ? "Queue is empty" : "No music found",
               screen.equals("queue")
                   ? "Choose tracks from the library"
-                  : category.equals("Folders")
-                      ? "Try another storage location, clear search, or rescan"
-                      : "Grant audio access, import a file, or rescan",
+                  : store.prefs.getBoolean(MusicSources.ONLY, false)
+                      ? "Check Settings → Library → Music folders or try a rescan"
+                      : category.equals("Folders")
+                          ? "Try another storage location, clear search, or rescan"
+                          : "Grant audio access, import a file, or rescan",
               "",
               "—"));
     }
@@ -2090,6 +2097,11 @@ public final class FooyangActivity extends Activity {
   @Override
   protected void onActivityResult(int req, int result, Intent data) {
     super.onActivityResult(req, result, data);
+    if (req == PICK_MUSIC_FOLDER) {
+      if (result == RESULT_OK && data != null) addMusicFolder(data.getData());
+      musicFoldersDialog();
+      return;
+    }
     if (req == ALLOW_UPDATE_INSTALL) {
       if (pendingUpdate != null && getPackageManager().canRequestPackageInstalls())
         offerInstall(pendingUpdate);
@@ -2312,6 +2324,103 @@ public final class FooyangActivity extends Activity {
         .show();
   }
 
+  private ArrayList<MusicSources.Root> chosenMusicFolders() {
+    return MusicSources.read(store.prefs.getString(MusicSources.SAVED, ""));
+  }
+
+  private String musicFoldersSummary() {
+    if (!store.prefs.getBoolean(MusicSources.ONLY, false)) return "All indexed music";
+    int n = chosenMusicFolders().size();
+    return n == 0 ? "No folders selected" : n == 1 ? "1 selected folder" : n + " selected folders";
+  }
+
+  private void sourceScopeChanged() {
+    // Keep saved playlists, queue, and ReplayGain data untouched. The old
+    // library list is no longer representative of the selected scan scope.
+    if (category.equals("Folders")) group = null;
+    library = new ArrayList<>();
+    artByAlbum.clear();
+    invalidateThumbs();
+    LibraryScanService.Job job = LibraryScanService.latest();
+    if (job != null && job.running()) {
+      deferredLibraryRefresh = true;
+      LibraryScanService.stop(this, job);
+    } else scan();
+  }
+
+  private void addMusicFolder(Uri folder) {
+    MusicSources.Root chosen = null;
+    if (folder != null && "com.android.externalstorage.documents".equals(folder.getAuthority())) {
+      try {
+        if (DocumentsContract.isTreeUri(folder))
+          chosen = MusicSources.parse(DocumentsContract.getTreeDocumentId(folder));
+      } catch (IllegalArgumentException ignored) {}
+    }
+    if (chosen == null) {
+      toast("Choose a folder on internal storage or a removable drive.");
+      return;
+    }
+    ArrayList<MusicSources.Root> roots = chosenMusicFolders();
+    for (MusicSources.Root old : roots) {
+      if (old.key().equals(chosen.key())) {
+        toast("That folder is already selected.");
+        return;
+      }
+    }
+    roots.add(chosen);
+    store.prefs.edit().putString(MusicSources.SAVED, MusicSources.save(roots))
+        .putBoolean(MusicSources.ONLY, true).apply();
+    sourceScopeChanged();
+  }
+
+  private void musicFoldersDialog() {
+    ScrollView scroll = new ScrollView(this);
+    LinearLayout pane = column();
+    pane.setPadding(dp(16), dp(6), dp(16), dp(8));
+    scroll.addView(pane);
+    ArrayList<MusicSources.Root> roots = chosenMusicFolders();
+    check(pane, "Only use selected folders", MusicSources.ONLY, false, this::sourceScopeChanged);
+    add(pane, txt("Includes subfolders and music already indexed by Android. "
+        + "Turn this off to use all storage, including file-picker imports.", 12, muted), -1, -2);
+    space(pane, 7);
+    LinearLayout rows = column();
+    add(pane, rows, -1, -2);
+    Runnable draw = new Runnable() {
+      @Override public void run() {
+        rows.removeAllViews();
+        if (roots.isEmpty()) {
+          add(rows, txt("No folders selected. Tap Add folder to choose one.", 14, muted), -1, -2);
+          return;
+        }
+        for (MusicSources.Root root : roots) {
+          LinearLayout row = row();
+          weight(row, txt(root.display(), 14, fg));
+          TextView remove = button("Remove", () -> {
+            roots.remove(root);
+            store.prefs.edit().putString(MusicSources.SAVED, MusicSources.save(roots)).apply();
+            if (store.prefs.getBoolean(MusicSources.ONLY, false)) sourceScopeChanged();
+            run();
+          });
+          remove.setContentDescription("Remove " + root.display() + " from music folders");
+          add(row, remove, -2, 44);
+          add(rows, row, -1, -2);
+        }
+      }
+    };
+    draw.run();
+    dialogBuilder().setTitle("Music folders").setView(scroll)
+        .setNegativeButton("Done", (d, w) -> { if (screen.equals("settings")) showSettings(); })
+        .setPositiveButton("Add folder", (d, w) -> {
+          Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+          try { startActivityForResult(picker, PICK_MUSIC_FOLDER); }
+          catch (ActivityNotFoundException e) {
+            toast("No Android folder picker is available.");
+            musicFoldersDialog();
+          }
+        }).show();
+  }
+
   private void categoryOrderDialog() {
     ArrayList<String> tabs = LibraryCategories.restore(store.prefs.getString("library_category_order", ""));
     ScrollView scroll = new ScrollView(this);
@@ -2429,7 +2538,9 @@ public final class FooyangActivity extends Activity {
         });
     section(c, "Library");
     check(c, "Include all indexed audio (not just music)", "all_audio", false, this::scan);
-    setting(c, "Rescan music library", "Internal and removable storage", this::rescanLibrary);
+    setting(c, "Music folders", musicFoldersSummary(), this::musicFoldersDialog);
+    setting(c, "Rescan music library", store.prefs.getBoolean(MusicSources.ONLY, false)
+        ? "Selected music folders" : "Internal and removable storage", this::rescanLibrary);
     setting(c, "Category order", "Reorder the tabs at the top of the library", this::categoryOrderDialog);
     setting(c, "Import audio files", "Use Android's file picker", this::pickAudio);
     setting(c, "Audio permission", hasAudioPermission() ? "Granted" : "Allow access to your local music",

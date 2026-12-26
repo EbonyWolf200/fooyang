@@ -4,7 +4,6 @@ import android.content.*;
 import android.database.Cursor;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
-import android.os.Build;
 import android.os.CancellationSignal;
 import android.os.OperationCanceledException;
 import android.provider.MediaStore;
@@ -28,25 +27,31 @@ final class LibraryStore {
 
   ArrayList<Track> scan() { return scan(null, null); }
 
+  String musicScopeKey() {
+    return prefs.getBoolean("all_audio", false) + ":"
+        + (prefs.getBoolean(MusicSources.ONLY, false) ? prefs.getString(MusicSources.SAVED, "") : "*");
+  }
+
   ArrayList<Track> scan(CancellationSignal cancel, ScanProgress progress) {
     LinkedHashMap<String, Track> found = new LinkedHashMap<>();
     String where = prefs.getBoolean("all_audio", false) ? null : "is_music != 0";
-    if (Build.VERSION.SDK_INT >= 29) {
-      for (String volume : MediaStore.getExternalVolumeNames(ctx))
-        scanVolume(
-            MediaStore.Audio.Media.getContentUri(volume),
-            found,
-            "external_primary".equals(volume) ? "Internal storage" : volume,
-            where, cancel, progress);
-    } else scanVolume(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, found, "Storage", where, cancel, progress);
+    boolean limited = prefs.getBoolean(MusicSources.ONLY, false);
+    List<MusicSources.Root> roots = limited ? MusicSources.read(prefs.getString(MusicSources.SAVED, "")) : null;
+    for (String volume : MediaStore.getExternalVolumeNames(ctx)) {
+      if (limited && !MusicSources.includesVolume(roots, volume)) continue;
+      scanVolume(MediaStore.Audio.Media.getContentUri(volume), found, volume, where, roots, cancel, progress);
+    }
     if (cancel != null) cancel.throwIfCanceled();
-    if (progress != null) progress.update("Checking imported files", 0, 0, found.size());
-    for (Track t : readTracks("imports")) found.putIfAbsent(t.uri, t);
+    if (!limited) {
+      if (progress != null) progress.update("Checking imported files", 0, 0, found.size());
+      for (Track t : readTracks("imports")) found.putIfAbsent(t.uri, t);
+    }
     return new ArrayList<>(found.values());
   }
 
-  private void scanVolume(Uri root, Map<String, Track> found, String volume, String where,
-      CancellationSignal cancel, ScanProgress progress) {
+  private void scanVolume(Uri root, Map<String, Track> found, String volumeKey, String where,
+      List<MusicSources.Root> roots, CancellationSignal cancel, ScanProgress progress) {
+    String volume = "external_primary".equals(volumeKey) ? "Internal storage" : volumeKey;
     String progressVolume = "Internal storage".equals(volume) || "Storage".equals(volume)
         ? volume : "Removable storage";
     if (progress != null) progress.update(progressVolume, 0, 0, found.size());
@@ -66,6 +71,10 @@ final class LibraryStore {
           String path = str(c, "_data");
           int cut = path.lastIndexOf('/');
           if (cut >= 0) rel = path.substring(0, cut);
+        }
+        if (roots != null && !MusicSources.includes(roots, volumeKey, FolderLocation.relative(rel))) {
+          if (progress != null) progress.update(progressVolume, checked, count, found.size());
+          continue;
         }
         int tr = (int) num(c, "track"), disc = tr >= 1000 ? tr / 1000 : 0;
         int track = tr % 1000;

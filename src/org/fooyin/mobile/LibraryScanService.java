@@ -27,13 +27,14 @@ public final class LibraryScanService extends Service {
 
   static final class Job {
     final int id;
+    final String scope;
     final CancellationSignal cancel = new CancellationSignal();
     volatile String volume = "Finding indexed music…";
     volatile int checked, total, found, errors;
     // Result and outcome are published together on the main thread.
     ArrayList<Track> result;
     String outcome = "";
-    Job(int id) { this.id = id; }
+    Job(int id, String scope) { this.id = id; this.scope = scope; }
     boolean running() { return outcome.isEmpty(); }
     String progress() {
       int n = checked, max = total;
@@ -57,7 +58,7 @@ public final class LibraryScanService extends Service {
 
   static Job begin(Context context) {
     if (latest != null && latest.running()) return latest;
-    latest = new Job(++sequence);
+    latest = new Job(++sequence, new LibraryStore(context).musicScopeKey());
     try {
       context.startForegroundService(new Intent(context, LibraryScanService.class)
           .putExtra("job", latest.id));

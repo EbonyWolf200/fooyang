@@ -160,6 +160,27 @@ public final class LogicTest {
     check(FolderLocation.display("Internal storage / /storage/emulated/0/Music/Test").equals("Music/Test")
         && FolderLocation.display("abcd-1234 / /storage/abcd-1234/Music/Test").equals("Music/Test")
         && FolderLocation.display("Internal storage / ").equals("Storage root"), "legacy and root paths");
+    MusicSources.Root phoneMusic = MusicSources.parse("primary:Music/FLAC/");
+    MusicSources.Root cardMusic = MusicSources.parse("ABCD-1234:Tunes");
+    List<MusicSources.Root> musicRoots = MusicSources.read(MusicSources.save(Arrays.asList(phoneMusic, cardMusic)));
+    check(musicRoots.size() == 2 && "external_primary:Music/FLAC".equals(musicRoots.get(0).key()),
+        "folder selections persist with normalized volume IDs");
+    check(MusicSources.includesVolume(musicRoots, "ABCD-1234")
+        && !MusicSources.includesVolume(musicRoots, "unselected-device"), "scan only selected volumes");
+    check(MusicSources.includes(musicRoots, "external_primary", "Music/FLAC")
+        && MusicSources.includes(musicRoots, "external_primary", "Music/FLAC/Album")
+        && !MusicSources.includes(musicRoots, "external_primary", "Music/FLAC2")
+        && !MusicSources.includes(musicRoots, "abcd-1234", "Music/FLAC"),
+        "include exact folders and descendants, not same-prefix sibling folders or other volumes");
+    check(MusicSources.includes(musicRoots, "abcd-1234", "Tunes/Album")
+        && !MusicSources.includes(Collections.emptyList(), "abcd-1234", "Tunes/Album"),
+        "removable selection works and empty restricted scope stays empty");
+    check(MusicSources.parse("primary:Music/../Pictures") == null
+        && MusicSources.parse("primary:/Music") == null && MusicSources.parse("missing") == null,
+        "reject malformed folder identities");
+    MusicSources.Root oddFolder = MusicSources.parse("primary:Music/Jazz | ライブ");
+    check(MusicSources.read(MusicSources.save(Collections.singletonList(oddFolder))).get(0).key().equals(oddFolder.key()),
+        "folder names with punctuation and Unicode round-trip");
     check(FooyinLogic.coverFit(580, 387, 310, 72, 242) == 193, "cover shrinks to fit");
     check(FooyinLogic.coverFit(900, 387, 310, 72, 242) == 242, "cover stays bounded");
     check(FooyinLogic.coverFit(410, 387, 310, 72, 242) == 72, "allow access via scrolling in short windows");
@@ -302,7 +323,7 @@ public final class LogicTest {
         && ArtworkRequest.scaleEdge(600, 1200, 320) == 160
         && ArtworkRequest.scaleEdge(24, 24, 320) == 24, "artwork size bound and aspect ratio");
     System.out.println(
-        "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle and random order, library category order and storage filtering, update validation, loudness and sample peak, FLAC"
+        "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle and random order, library category order, storage filtering and selected sources, update validation, loudness and sample peak, FLAC"
             + " and ID3 tag parsing, LRC synchronization, continuous seek, reversed PCM, artwork request ordering");
   }
 }
