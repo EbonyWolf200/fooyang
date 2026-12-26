@@ -5,41 +5,11 @@ on:
   schedule:
     - cron: '37 13 * * 1'
   workflow_dispatch:
-    inputs:
-      initialize_source:
-        description: 'One-time import of the reviewed v0.1.7 source bundle'
-        type: boolean
-        default: false
 permissions:
   contents: read
 jobs:
-  initialize:
-    if: github.event_name == 'workflow_dispatch' && inputs.initialize_source && github.repository == 'EbonyWolf200/fooyang' && github.ref == 'refs/heads/main'
-    permissions:
-      contents: write
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          fetch-depth: 0
-      - name: Import the reviewed source from the verified initial commit
-        shell: bash
-        run: |
-          set -euo pipefail
-          test ! -e src
-          dir=$(mktemp -d)
-          git show 3f4929af626c76813aa70304424029e59984dd35:fooyang-v0.1.7-alpha-source.zip > "$dir/source.zip"
-          unzip -q "$dir/source.zip" -d "$dir/files"
-          for path in src res tests tools artwork AndroidManifest.xml build.sh test.sh AUTOMATION.md .gitignore; do
-            test ! -e "$path"
-            cp -a "$dir/files/$path" .
-            git add -- "$path"
-          done
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Import reviewed Fooyang Android source'
-          git push origin HEAD:refs/heads/main
   candidate:
-    if: github.event_name != 'schedule' && !inputs.initialize_source
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -47,7 +17,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Install SDK and verify compiler
-        if: hashFiles('tools/build-candidate.sh') != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -55,7 +24,6 @@ jobs:
           curl --fail --silent --show-error --location --proto '=https' --retry 2 'https://repo.maven.apache.org/maven2/org/eclipse/jdt/ecj/3.39.0/ecj-3.39.0.jar' -o "$RUNNER_TEMP/ecj.jar"
           printf '%s  %s\n' '01f5a92ac19bb2b3bf85e295a68f2c73c264369109158b566ce9b490af982948' "$RUNNER_TEMP/ecj.jar" | sha256sum --check
       - name: Build and test unsigned candidate
-        if: hashFiles('tools/build-candidate.sh') != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -66,7 +34,6 @@ jobs:
           export ECJ_JAR="$RUNNER_TEMP/ecj.jar"
           bash tools/build-candidate.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: hashFiles('tools/build-candidate.sh') != ''
         with:
           name: fooyang-unsigned
           path: |
@@ -75,7 +42,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   upstream:
-    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && !inputs.initialize_source
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
