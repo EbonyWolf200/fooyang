@@ -168,8 +168,37 @@ public final class LogicTest {
             && Lyrics.current(lyrics, 2100) == 1
             && Lyrics.current(lyrics, 3105) == 2,
         "LRC timing and offset");
+    check(HoldSeek.isTap(399) && !HoldSeek.isTap(400), "hold threshold preserves brief taps");
+    check(HoldSeek.position(8000, 24000, 50, 1, 2, true) == 8100, "fluid forward scrub");
+    check(HoldSeek.position(8000, 24000, 50, -1, 1, false) == 7950, "fluid reverse scrub");
+    check(HoldSeek.position(8000, 24000, 99999, -1, 1, false) == 0, "reverse stops at zero");
+    check(HoldSeek.position(8000, 24000, 99999, 1, 2, true) == 23880, "forward retains end margin");
+    check(HoldSeek.position(23950, 24000, 99999, 1, 2, true) == 23950, "never rewind near tail");
+    check(HoldSeek.position(Integer.MAX_VALUE - 1000, Integer.MAX_VALUE, Long.MAX_VALUE, 1, 2, false)
+        == Integer.MAX_VALUE, "duration clamp avoids overflow");
+    check(HoldSeek.stepSeconds(2) == 2 && HoldSeek.stepSeconds(30) == 30
+        && HoldSeek.stepSeconds(200) == 5, "validated step settings");
+    check(HoldSeek.stepPosition(7000, 60000, 1, 2, true) == 9000, "two-second forward step");
+    check(HoldSeek.stepPosition(7000, 60000, -1, 10, true) == 0, "step clamps to start");
+    check(HoldSeek.stepPosition(59000, 60000, 1, 30, true) == 59250, "stepped playback keeps the tail");
+    near(HoldSeek.durationScale(0), .75, "gentle speed");
+    near(HoldSeek.durationScale(1), 1, "default smooth speed");
+    near(HoldSeek.durationScale(2), 1.5, "fast smooth speed");
+    short[] stereoPcm = {1, 10, 2, 20, 3, 30};
+    ReversePcm.reverseFrames(stereoPcm, 2);
+    check(Arrays.equals(stereoPcm, new short[]{3, 30, 2, 20, 1, 10}), "reverse preserves channel order");
+    short[] monoPcm = {1, 2, 3, 4};
+    ReversePcm.reverseFrames(monoPcm, 1);
+    check(Arrays.equals(monoPcm, new short[]{4, 3, 2, 1}), "reverse mono frames");
+    check(ReversePcm.windowFrame(1, 44_100) == 1 && ReversePcm.windowFrame(1_000_000, 44_100) == 44_100,
+        "time crop uses a half-open sample interval");
+    check(ReversePcm.clampOffset(9, 10, 6) == 0 && ReversePcm.clampOffset(17, 10, 6) == 6
+        && ReversePcm.clampOffset(13, 10, 6) == 3, "window clips decoder buffer");
+    check(ReversePcm.positionMs(4000, 48_000, 48_000) == 3000, "position follows output frames");
+    check(ReversePcm.floatToShort(1) == 32767 && ReversePcm.floatToShort(-1) == -32768,
+        "float to PCM saturates");
     System.out.println(
         "PASS: format, nested format, replace, ReplayGain source/clip/order, shuffle order, update validation, loudness and sample peak, FLAC"
-            + " and ID3 tag parsing, LRC synchronization");
+            + " and ID3 tag parsing, LRC synchronization, continuous seek, reversed PCM");
   }
 }

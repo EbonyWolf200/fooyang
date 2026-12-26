@@ -63,6 +63,7 @@ public final class FooyangActivity extends Activity {
   ImageView art;
   SeekBar seek;
   boolean dragging = false;
+  private SeekPress seekPress;
   String category = "Tracks",
       group = null,
       screen = "library",
@@ -137,6 +138,7 @@ public final class FooyangActivity extends Activity {
 
   @Override
   public void onStop() {
+    cancelSeekPress();
     updateVisible = false;
     super.onStop();
     handler.removeCallbacks(tick);
@@ -319,6 +321,7 @@ public final class FooyangActivity extends Activity {
   }
 
   void base(String page) {
+    cancelSeekPress();
     screen = page;
     thumbWorker.getQueue().clear();
     miniTitle =
@@ -1307,7 +1310,7 @@ public final class FooyangActivity extends Activity {
         playback.previous();
       }
     });
-    previous.setContentDescription("Previous track");
+    bindHoldSeek(previous, -1, "Previous track", "rewind");
     previous.setTextSize(30);
     add(controls, previous, 68, 54);
     space(controls, 10);
@@ -1324,7 +1327,7 @@ public final class FooyangActivity extends Activity {
         playback.next(true);
       }
     });
-    next.setContentDescription("Next track");
+    bindHoldSeek(next, 1, "Next track", "fast-forward");
     next.setTextSize(30);
     add(controls, next, 68, 54);
     add(body, controls, -1, -2);
@@ -1459,10 +1462,108 @@ public final class FooyangActivity extends Activity {
         .setNegativeButton("Cancel", null).show();
   }
 
+  private void bindHoldSeek(TextView button, int direction, String tap, String hold) {
+    button.setContentDescription(tap + "; hold to " + hold);
+    button.setOnLongClickListener(v -> {
+      // Android accessibility/keyboard long-clicks receive one seek step.
+      if (playback != null && playback.current() != null)
+        playback.seek(HoldSeek.stepPosition(playback.position(), playback.duration(), direction,
+            store.prefs.getInt("hold_seek_seconds", 5), true));
+      return true;
+    });
+    button.setOnTouchListener((v, event) -> {
+      int kind = event.getActionMasked();
+      if (kind == MotionEvent.ACTION_DOWN) {
+        cancelSeekPress();
+        seekPress = new SeekPress(button, direction, event.getPointerId(0), event.getDownTime());
+        button.setPressed(true);
+        handler.postDelayed(seekPress, HoldSeek.HOLD_MS);
+        return true;
+      }
+      SeekPress press = seekPress;
+      if (press == null || press.button != button) return true;
+      int pointerIndex = event.findPointerIndex(press.pointer);
+      boolean inside = pointerIndex >= 0 && event.getX(pointerIndex) >= 0
+          && event.getY(pointerIndex) >= 0 && event.getX(pointerIndex) < button.getWidth()
+          && event.getY(pointerIndex) < button.getHeight();
+      if (kind == MotionEvent.ACTION_CANCEL || kind == MotionEvent.ACTION_POINTER_DOWN || !inside) {
+        cancelSeekPress();
+      } else if (kind == MotionEvent.ACTION_UP) {
+        boolean tapAction = !press.held && HoldSeek.isTap(event.getEventTime() - press.downTime);
+        cancelSeekPress();
+        if (tapAction && press.sameTrack()) button.performClick();
+      }
+      return true;
+    });
+    button.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+      @Override public void onViewAttachedToWindow(View v) {}
+      @Override public void onViewDetachedFromWindow(View v) {
+        if (seekPress != null && seekPress.button == v) cancelSeekPress();
+      }
+    });
+  }
+
+  private void cancelSeekPress() {
+    SeekPress press = seekPress;
+    seekPress = null;
+    if (press != null) {
+      handler.removeCallbacks(press);
+      if (press.service != null && press.transport != null)
+        press.service.finishHeldTransport(press.transport, true);
+      press.button.setPressed(false);
+      updatePlayer();
+      if (press.button.getParent() != null)
+        press.button.getParent().requestDisallowInterceptTouchEvent(false);
+    }
+  }
+
+  private final class SeekPress implements Runnable {
+    final TextView button;
+    final int pointer;
+    final long downTime;
+    final int direction;
+    final PlaybackService service = playback;
+    final Track track = service == null ? null : service.current();
+    final Object player = service == null ? null : service.player;
+    boolean held;
+    PlaybackService.HeldTransport transport;
+
+    SeekPress(TextView button, int direction, int pointer, long downTime) {
+      this.button = button;
+      this.direction = direction;
+      this.pointer = pointer;
+      this.downTime = downTime;
+    }
+
+    boolean sameTrack() {
+      return playback == service
+          && (service == null || service.current() == track && service.player == player);
+    }
+
+    @Override public void run() {
+      if (seekPress != this || !button.isAttachedToWindow() || !sameTrack()) {
+        if (seekPress == this) cancelSeekPress();
+        return;
+      }
+      if (!held) {
+        held = true;
+        button.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        if (button.getParent() != null) button.getParent().requestDisallowInterceptTouchEvent(true);
+        if (service != null) transport = service.startHeldTransport(direction);
+      }
+      if (transport == null || !service.tickHeldTransport(transport)) {
+        cancelSeekPress();
+        return;
+      }
+      updatePlayer();
+      handler.postDelayed(this, HoldSeek.FRAME_MS);
+    }
+  }
+
   void updatePlayer() {
     if (playback == null) return;
     Track t = playback.current();
-    boolean active = playback.isPlaying() || playback.loading;
+    boolean active = playback.reportsPlaying() || playback.loading;
     String title = t == null ? "Nothing playing" : t.title;
     String sub =
         !playback.error.isEmpty()
@@ -1482,10 +1583,12 @@ public final class FooyangActivity extends Activity {
       shuffleBtn.setTextColor(playback.shuffle ? accent : muted);
       repeatBtn.setTextColor(playback.repeat != 0 ? accent : muted);
       if (!dragging) {
-        seek.setMax(Math.max(1, playback.duration()));
-        seek.setProgress(playback.position());
-        nowTime.setText(Track.time(playback.position()));
-        nowRemain.setText("−" + Track.time(Math.max(0, playback.duration() - playback.position())));
+        int duration = playback.duration();
+        int position = playback.position();
+        seek.setMax(Math.max(1, duration));
+        seek.setProgress(position);
+        nowTime.setText(Track.time(position));
+        nowRemain.setText("−" + Track.time(Math.max(0, duration - position)));
       }
       String r = store.prefs.getString("rg_mode", "Off");
       lyricsText.setText(
@@ -1954,6 +2057,11 @@ public final class FooyangActivity extends Activity {
             store.prefs.getFloat("speed", 1f),
             store.prefs.getFloat("pitch", 1f)),
         this::speedDialog);
+    setting(c, "Seek controls",
+        store.prefs.getBoolean("hold_seek_stepped", false)
+            ? "Stepped • " + HoldSeek.stepSeconds(store.prefs.getInt("hold_seek_seconds", 5)) + " seconds"
+            : "Smooth • " + SEEK_SPEED_NAMES[Math.max(0, Math.min(2, store.prefs.getInt("hold_seek_profile", 1)))],
+        this::seekControlsDialog);
     setting(c, "Sleep timer", "Pause automatically", this::sleepDialog);
     check(
         c,
@@ -1972,6 +2080,52 @@ public final class FooyangActivity extends Activity {
     setting(c, "App updates", "Installed: " + installedVersion(), this::appUpdates);
     setting(c, "About Fooyang", installedVersion() + " • GPL-3.0-or-later", this::about);
     setting(c, "Playback queue", "Manage upcoming tracks", this::showQueue);
+  }
+
+  private static final String[] SEEK_SPEED_NAMES = {"Gentle", "Normal", "Fast"};
+  private static final int[] SEEK_STEPS = {2, 5, 10, 15, 30};
+
+  private Spinner seekSpinner(String[] options, int selected) {
+    Spinner spinner = new Spinner(this);
+    ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, options);
+    adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+    spinner.setAdapter(adapter);
+    spinner.setSelection(selected);
+    return spinner;
+  }
+
+  private void seekControlsDialog() {
+    LinearLayout pane = column();
+    pane.setPadding(dp(18), dp(8), dp(18), 0);
+    int selectedStep = HoldSeek.stepSeconds(store.prefs.getInt("hold_seek_seconds", 5));
+    int stepIndex = 1;
+    String[] labels = new String[SEEK_STEPS.length];
+    for (int i = 0; i < SEEK_STEPS.length; i++) {
+      labels[i] = SEEK_STEPS[i] + " seconds";
+      if (SEEK_STEPS[i] == selectedStep) stepIndex = i;
+    }
+    Spinner mode = seekSpinner(new String[]{"Smooth", "Stepped"},
+        store.prefs.getBoolean("hold_seek_stepped", false) ? 1 : 0);
+    Spinner step = seekSpinner(labels, stepIndex);
+    String[] speeds = {"Gentle • 1.5× forward / 0.75× reverse",
+        "Normal • 2× forward / 1× reverse", "Fast • 3× forward / 1.5× reverse"};
+    Spinner speed = seekSpinner(speeds, Math.max(0, Math.min(2, store.prefs.getInt("hold_seek_profile", 1))));
+    add(pane, txt("When you hold Next or Previous", 14, fg), -1, -2);
+    add(pane, mode, -1, 48);
+    add(pane, txt("Seek step (Stepped mode and accessibility seek)", 14, fg), -1, -2);
+    add(pane, step, -1, 48);
+    add(pane, txt("Speed (Smooth mode)", 14, fg), -1, -2);
+    add(pane, speed, -1, 48);
+    add(pane, txt("Short taps still skip tracks. Smooth speeds are approximate and depend on your device.", 12, muted), -1, -2);
+    ScrollView scroll = new ScrollView(this);
+    scroll.addView(pane);
+    dialogBuilder().setTitle("Seek controls").setView(scroll)
+        .setPositiveButton("Save", (dialog, which) -> {
+          store.prefs.edit().putBoolean("hold_seek_stepped", mode.getSelectedItemPosition() == 1)
+              .putInt("hold_seek_seconds", SEEK_STEPS[step.getSelectedItemPosition()])
+              .putInt("hold_seek_profile", speed.getSelectedItemPosition()).apply();
+          if (screen.equals("settings")) showSettings();
+        }).setNegativeButton("Cancel", null).show();
   }
 
   void section(LinearLayout c, String s) {

@@ -1,4 +1,4 @@
-# Fooyang — Android music player (0.1.7 Alpha)
+# Fooyang — Android music player (0.1.10 Alpha)
 
 The unofficial fooyin mobile companion.
 
@@ -50,6 +50,30 @@ and device equalizer are newly written against the Android platform SDK.
 - Background playback, Dolby/device DSP, USB devices, actual codec playback,
   and touch layout have not been device-tested. This is an alpha, not a
   production release.
+
+## Alpha 0.1.10
+
+- **Settings → Playback → Seek controls** lets you keep continuous **Smooth**
+  playback (Gentle, Normal, or Fast) or choose **Stepped** with 2-, 5-, 10-,
+  15-, or 30-second jumps. The step size also applies to accessibility
+  long-click seeking. Short taps retain the existing skip actions.
+
+## Alpha 0.1.9
+
+- Tapping Previous and Next still skips normally. Holding Next while playback
+  is active speeds the song up continuously, then restores your saved speed.
+- Holding Previous plays a bounded reverse PCM preview on supported local
+  mono/stereo tracks. While paused, or if a decoder cannot provide preview
+  audio, held seeking moves the timeline silently. Releasing the button
+  resumes from that position if the track was previously playing.
+- Reverse preview uses a separate audio stream: the current gain is applied
+  but the player's session equalizer is not used for the preview.
+
+## Alpha 0.1.8
+
+- In Now Playing, hold Next to fast-forward or Previous to rewind. Seeking
+  starts after a brief hold and repeats in five-second steps; lift to stop.
+  A short tap keeps the usual track controls.
 
 ## Alpha 0.1.7
 
@@ -137,7 +161,7 @@ export ECJ_JAR=/path/to/ecj-3.39.0.jar
 ./build.sh
 ```
 
-The script creates build/fooyang-v0.1.7-alpha.apk. By default, it creates
+The script creates build/fooyang-v0.1.10-alpha.apk. By default, it creates
 a local development key if none exists. The signing key is intentionally
 excluded from this source archive. Keep a signing key private. Android will
 not install a later build with a different signing certificate as an update.

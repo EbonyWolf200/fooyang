@@ -26,6 +26,35 @@ public final class PlaybackService extends Service {
   boolean shuffle = false;
   int repeat = 0;
   MediaPlayer player, preloaded;
+  private HeldTransport heldTransport;
+
+  static final class HeldTransport {
+    final int direction;
+    final boolean wasPlaying;
+    final MediaPlayer player;
+    final Track track;
+    final int duration;
+    int anchor, target, stepCursor, stepSeconds;
+    long nextStepTime;
+    boolean stepped, steppedBoundary;
+    long anchorTime, lastReverseProgress;
+    float speed;
+    boolean nativeForward, forwardAtEnd;
+    ReverseAudio reverse;
+
+    HeldTransport(int direction, boolean wasPlaying, MediaPlayer player, Track track,
+        int duration, int position) {
+      this.direction = direction;
+      this.wasPlaying = wasPlaying;
+      this.player = player;
+      this.track = track;
+      this.duration = duration;
+      this.anchor = this.target = position;
+      this.anchorTime = this.lastReverseProgress = SystemClock.elapsedRealtime();
+      this.speed = direction > 0 ? 2f : 1f;
+    }
+  }
+
   int preloadedIndex = -1;
   boolean prepared, loading, wasPlayingOnLoss, started, preloadReady;
   int resumePosition = 0;
@@ -164,12 +193,172 @@ public final class PlaybackService extends Service {
     }
   }
 
+  boolean reportsPlaying() {
+    return heldTransport != null ? heldTransport.wasPlaying : isPlaying();
+  }
+
   int position() {
+    HeldTransport held = heldTransport;
+    if (held != null && (!held.nativeForward || held.forwardAtEnd)) return held.target;
+    return rawPosition();
+  }
+
+  private int rawPosition() {
     try {
       return prepared && player != null ? player.getCurrentPosition() : resumePosition;
     } catch (Exception e) {
       return resumePosition;
     }
+  }
+
+  HeldTransport startHeldTransport(int direction) {
+    if (heldTransport != null || current() == null || loading) return null;
+    int length = duration();
+    if (length <= 0) return null;
+    boolean playing = isPlaying();
+    HeldTransport held = new HeldTransport(direction, playing, player, current(), length,
+        Math.max(0, Math.min(length, rawPosition())));
+    heldTransport = held;
+    detachPreload();
+    held.stepped = store.prefs.getBoolean("hold_seek_stepped", false);
+    held.stepSeconds = HoldSeek.stepSeconds(store.prefs.getInt("hold_seek_seconds", 5));
+    if (held.stepped) {
+      held.stepCursor = held.target;
+      held.speed = 1f; // In stepped mode, normal audio continues between jumps.
+      held.nextStepTime = held.anchorTime;
+      changed();
+      return held;
+    }
+    float rateScale = HoldSeek.durationScale(store.prefs.getInt("hold_seek_profile", 1));
+    held.speed *= rateScale;
+    if (direction > 0 && playing && prepared && player != null) {
+      double normalSpeed = store.prefs.getFloat("speed", 1f);
+      float speed = (float) Math.min(3f, Math.max(normalSpeed + .25f, Math.max(2f, 1.5 * normalSpeed) * rateScale));
+      try {
+        player.setPlaybackParams(new PlaybackParams().setSpeed(speed)
+            .setPitch(store.prefs.getFloat("pitch", 1f))
+            .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_FAIL));
+        held.speed = speed;
+        held.nativeForward = true;
+        changed();
+        return held;
+      } catch (RuntimeException ignored) {
+        // Some devices reject variable speed for a particular decoder.
+      }
+    }
+    if (playing && player != null) {
+      try {
+        player.pause();
+      } catch (RuntimeException e) {
+        heldTransport = null;
+        applySpeed();
+        rebuildPreload();
+        return null;
+      }
+      if (direction < 0 && held.target > 0) {
+        cancelAutoScan();
+        try {
+          held.reverse = new ReverseAudio(this, held.track, held.target, volume(effectiveTags()), held.speed);
+          held.reverse.start();
+        } catch (RuntimeException e) {
+          if (held.reverse != null) held.reverse.stop();
+          held.reverse = null;
+        }
+      }
+    }
+    changed();
+    return held;
+  }
+
+  boolean tickHeldTransport(HeldTransport held) {
+    if (held == null || heldTransport != held || held.player != player || held.track != current()) return false;
+    if (held.stepped) {
+      long now = SystemClock.elapsedRealtime();
+      if (!held.steppedBoundary && now >= held.nextStepTime) {
+        held.nextStepTime = now + HoldSeek.STEP_REPEAT_MS;
+        int target = HoldSeek.stepPosition(held.stepCursor, held.duration, held.direction,
+            held.stepSeconds, held.wasPlaying);
+        boolean atBoundary = held.direction < 0 ? target == 0
+            : target >= Math.max(held.stepCursor, held.duration - (held.wasPlaying ? HoldSeek.STEP_TAIL_MS : 0));
+        if (player != null && prepared) {
+          try {
+            if (atBoundary && player.isPlaying()) player.pause();
+            if (target != held.stepCursor) player.seekTo(target, MediaPlayer.SEEK_CLOSEST);
+          } catch (RuntimeException ignored) {}
+        }
+        held.target = held.stepCursor = target;
+        held.steppedBoundary = atBoundary;
+      }
+      return true;
+    }
+    if (held.nativeForward) {
+      if (!held.forwardAtEnd) {
+        held.target = Math.max(0, Math.min(held.duration, rawPosition()));
+        if (held.target >= held.duration - HoldSeek.END_MARGIN_MS) {
+          try { if (player.isPlaying()) player.pause(); } catch (RuntimeException ignored) {}
+          held.forwardAtEnd = true;
+        }
+      }
+      return true;
+    }
+    long now = SystemClock.elapsedRealtime();
+    if (held.reverse != null) {
+      int present = Math.min(held.target, Math.max(0, held.reverse.positionMs()));
+      if (present < held.target) held.lastReverseProgress = now;
+      held.target = present;
+      if (!held.reverse.failed() && (held.reverse.finished()
+          || (held.reverse.started() ? now - held.lastReverseProgress < 1000
+                                     : now - held.anchorTime < 1600))) return true;
+      // If the decoder is unsupported or too slow to prime, continue silently from
+      // the last presented frame instead of restarting or leaving the button stuck.
+      held.reverse.stop();
+      held.reverse = null;
+      held.anchor = held.target;
+      held.anchorTime = now;
+    }
+    held.target = HoldSeek.position(held.anchor, held.duration, now - held.anchorTime,
+        held.direction, held.speed, held.wasPlaying);
+    return true;
+  }
+
+  void finishHeldTransport(HeldTransport held, boolean resume) {
+    if (held == null || heldTransport != held) return;
+    if (!held.stepped) tickHeldTransport(held); // Releasing a stepped hold never adds another jump.
+    heldTransport = null;
+    if (held.reverse != null) {
+      held.reverse.stop();
+      held.target = Math.min(held.target, Math.max(0, held.reverse.positionMs()));
+    }
+    if (held.player != player || held.track != current()) return;
+    int target = held.target;
+    if (held.stepped && !held.steppedBoundary && held.wasPlaying && player != null) {
+      // Within the inter-step interval the real player can be slightly ahead of
+      // the last seek; only trust it once it is near the last requested position.
+      int actual = rawPosition();
+      if (Math.abs((long) actual - target) < 650) target = actual;
+    }
+    if (held.forwardAtEnd) target = Math.min(target, Math.max(0, held.duration - HoldSeek.END_MARGIN_MS));
+    resumePosition = Math.max(0, Math.min(target, held.duration));
+    boolean shouldPlay = held.wasPlaying && resume;
+    if (player != null && prepared) {
+      try {
+        if (!held.stepped && (!held.nativeForward || held.forwardAtEnd)
+            || held.stepped && held.forwardAtEnd)
+          player.seekTo(resumePosition, MediaPlayer.SEEK_CLOSEST);
+        if (!held.stepped)
+          player.setPlaybackParams(new PlaybackParams()
+              .setSpeed(store.prefs.getFloat("speed", 1f)).setPitch(store.prefs.getFloat("pitch", 1f)));
+      } catch (RuntimeException ignored) {}
+      try {
+        // Applying playback params can start a paused MediaPlayer.
+        if (shouldPlay && !player.isPlaying()) player.start();
+        else if (!shouldPlay && player.isPlaying()) player.pause();
+      } catch (RuntimeException ignored) {}
+    }
+    store.prefs.edit().putInt("queue_index", index).putInt("queue_pos", resumePosition).apply();
+    if (shouldPlay) refreshAutoScan();
+    rebuildPreload();
+    changed();
   }
 
   int duration() {
@@ -216,7 +405,7 @@ public final class PlaybackService extends Service {
     if (at == index && replacement < 0 && oldPosition > 0)
       replacement = order.get(oldPosition - 1);
     boolean currentRemoved = at == index;
-    boolean active = isPlaying() || loading;
+    boolean active = reportsPlaying() || loading;
     queue.remove(at);
     FooyinLogic.removeFromOrder(order, at);
     index = replacement > at ? replacement - 1 : replacement;
@@ -286,6 +475,7 @@ public final class PlaybackService extends Service {
   }
 
   void previous() {
+    finishHeldTransport(heldTransport, true);
     if (position() > 3000) {
       seek(0);
       return;
@@ -305,6 +495,7 @@ public final class PlaybackService extends Service {
   }
 
   void play() {
+    finishHeldTransport(heldTransport, false);
     if (current() == null) return;
     error = "";
     if (loading) return;
@@ -329,6 +520,7 @@ public final class PlaybackService extends Service {
   }
 
   void pause() {
+    finishHeldTransport(heldTransport, false);
     wasPlayingOnLoss = false;
     if (loading) {
       releasePlayer();
@@ -344,7 +536,7 @@ public final class PlaybackService extends Service {
   }
 
   void toggle() {
-    if (isPlaying() || loading) pause();
+    if (reportsPlaying() || loading) pause();
     else play();
   }
 
@@ -364,6 +556,7 @@ public final class PlaybackService extends Service {
   }
 
   void seek(int pos) {
+    finishHeldTransport(heldTransport, true);
     resumePosition = Math.max(0, Math.min(duration(), pos));
     try {
       if (prepared && player != null) player.seekTo(resumePosition, MediaPlayer.SEEK_CLOSEST);
@@ -470,6 +663,14 @@ public final class PlaybackService extends Service {
 
   private void completed(MediaPlayer p) {
     if (p != player) return;
+    if (heldTransport != null && heldTransport.player == p) {
+      if (heldTransport.nativeForward || heldTransport.stepped) {
+        heldTransport.target = Math.max(0, heldTransport.duration - HoldSeek.END_MARGIN_MS);
+        heldTransport.forwardAtEnd = true;
+        heldTransport.steppedBoundary = true;
+      }
+      return;
+    }
     int n = nextIndex(false);
     if (n >= 0 && preloaded != null && preloadReady && preloadedIndex == n) {
       MediaPlayer old = player;
@@ -528,6 +729,7 @@ public final class PlaybackService extends Service {
   }
 
   void rebuildPreload() {
+    if (heldTransport != null) return;
     detachPreload();
     if (player == null
         || !prepared
@@ -594,6 +796,9 @@ public final class PlaybackService extends Service {
   }
 
   private void releasePlayer() {
+    HeldTransport held = heldTransport;
+    heldTransport = null;
+    if (held != null && held.reverse != null) held.reverse.stop();
     detachPreload();
     if (eq != null) {
       try {
@@ -657,6 +862,8 @@ public final class PlaybackService extends Service {
     FooyinLogic.Gain effective = effectiveTags();
     gainScale = scale(effective);
     float v = volume(effective);
+    HeldTransport held = heldTransport;
+    if (held != null && held.reverse != null) held.reverse.setVolume(v);
     try {
       if (player != null) player.setVolume(v, v);
     } catch (Exception ignored) {
@@ -697,6 +904,7 @@ public final class PlaybackService extends Service {
   }
 
   void applySpeed() {
+    if (heldTransport != null) return;
     try {
       if (player != null && prepared) {
         boolean playing = isPlaying();
@@ -729,7 +937,8 @@ public final class PlaybackService extends Service {
       pause();
     } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
         || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-      wasPlayingOnLoss = isPlaying();
+      wasPlayingOnLoss = reportsPlaying();
+      finishHeldTransport(heldTransport, false);
       if (wasPlayingOnLoss) {
         try {
           player.pause();
@@ -781,7 +990,7 @@ public final class PlaybackService extends Service {
         .setContentText(t == null ? "Nothing playing" : t.artist)
         .setContentIntent(open())
         .setVisibility(Notification.VISIBILITY_PUBLIC)
-        .setOngoing(isPlaying() || loading)
+        .setOngoing(reportsPlaying() || loading)
         .setOnlyAlertOnce(true)
         .addAction(
             new Notification.Action.Builder(
@@ -789,11 +998,11 @@ public final class PlaybackService extends Service {
                 .build())
         .addAction(
             new Notification.Action.Builder(
-                    isPlaying() || loading
+                    reportsPlaying() || loading
                         ? android.R.drawable.ic_media_pause
                         : android.R.drawable.ic_media_play,
-                    isPlaying() || loading ? "Pause" : "Play",
-                    action(isPlaying() || loading ? "pause" : "play"))
+                    reportsPlaying() || loading ? "Pause" : "Play",
+                    action(reportsPlaying() || loading ? "pause" : "play"))
                 .build())
         .addAction(
             new Notification.Action.Builder(
@@ -834,7 +1043,7 @@ public final class PlaybackService extends Service {
     int state =
         loading
             ? PlaybackState.STATE_BUFFERING
-            : isPlaying()
+            : reportsPlaying()
                 ? PlaybackState.STATE_PLAYING
                 : t == null ? PlaybackState.STATE_NONE : PlaybackState.STATE_PAUSED;
     session.setPlaybackState(
@@ -847,7 +1056,9 @@ public final class PlaybackService extends Service {
                     | PlaybackState.ACTION_SKIP_TO_NEXT
                     | PlaybackState.ACTION_SKIP_TO_PREVIOUS
                     | PlaybackState.ACTION_SEEK_TO)
-            .setState(state, position(), isPlaying() ? 1f : 0f)
+            .setState(state, position(), heldTransport != null && heldTransport.wasPlaying
+                ? (heldTransport.stepped ? 1f : heldTransport.direction * heldTransport.speed)
+                : isPlaying() ? 1f : 0f)
             .build());
     session.setSessionActivity(open());
   }
