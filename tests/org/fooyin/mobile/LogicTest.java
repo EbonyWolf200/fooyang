@@ -81,6 +81,9 @@ public final class LogicTest {
     UpdateSpec release = new UpdateSpec(6, "0.1.5-alpha", "fooyin-mobile-v0.1.5-alpha.apk", sha, 1000);
     check(UpdateSpec.newer(release.versionCode, 5) && !UpdateSpec.newer(5, 5)
         && !UpdateSpec.newer(4, 5), "update upgrade only");
+    check(UpdateSpec.latestManifest().toString().equals(
+        "https://github.com/EbonyWolf200/fooyang/releases/latest/download/fooyin-mobile-update.json"),
+        "pin official Fooyang feed");
     check(UpdateSpec.repository(" https://github.com/owner/repo/ ").equals("owner/repo"), "normalize feed");
     java.net.URI redirect = java.net.URI.create("https://github.com/Owner/Repo/releases/download/v0.1.5-alpha/" + UpdateSpec.MANIFEST);
     check("v0.1.5-alpha".equals(UpdateSpec.releaseTag("owner/repo", redirect)), "pin manifest release");

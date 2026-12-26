@@ -115,6 +115,13 @@ public final class FooyangActivity extends Activity {
     coverPickKey = b == null ? null : b.getString("coverPickKey");
     pendingUpdate = b == null ? null : b.getString("pendingUpdate");
     store = new LibraryStore(this);
+    String oldUpdateRepo = store.prefs.getString("update_repo", null);
+    if (oldUpdateRepo != null) {
+      SharedPreferences.Editor edit = store.prefs.edit().remove("update_repo");
+      if (!UpdateSpec.OFFICIAL_REPOSITORY.equalsIgnoreCase(oldUpdateRepo))
+        edit.remove("update_checked");
+      edit.apply();
+    }
     sort = store.prefs.getString("sort", "Title");
     applyTheme();
     showLibrary();
@@ -2516,50 +2523,27 @@ public final class FooyangActivity extends Activity {
     LinearLayout pane = column();
     pane.setPadding(dp(18), dp(6), dp(18), dp(3));
     add(pane, txt("Installed: " + installedVersion(), 15, fg), -1, -2);
-    EditText repoField = new EditText(this);
-    repoField.setTextColor(fg);
-    repoField.setHintTextColor(muted);
-    repoField.setSingleLine(true);
-    repoField.setInputType(android.text.InputType.TYPE_CLASS_TEXT
-        | android.text.InputType.TYPE_TEXT_VARIATION_URI);
-    repoField.setHint("GitHub release repository: owner/repo");
-    repoField.setText(store.prefs.getString("update_repo", ""));
-    add(pane, repoField, -1, 50);
-    add(pane, txt("Only use a repo you trust. Until one is configured, get the APK from your Library.", 13, muted), -1, -2);
+    add(pane, txt("Updates from " + UpdateSpec.OFFICIAL_REPOSITORY, 13, muted), -1, -2);
     Switch launch = new Switch(this);
     launch.setText("Check on launch (at most daily)");
     launch.setTextColor(fg);
     launch.setChecked(store.prefs.getBoolean("update_auto", false));
+    launch.setOnCheckedChangeListener((v, enabled) -> store.prefs.edit()
+        .putBoolean("update_auto", enabled).apply());
     add(pane, launch, -1, 50);
-    AlertDialog dialog = dialogBuilder().setTitle("App updates").setView(pane)
-        .setPositiveButton("Save & check", null)
-        .setNeutralButton("Library", (d, w) -> {
-          try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://chatgpt.com/library"))); }
-          catch (ActivityNotFoundException e) { toast("Open your ChatGPT Library in a browser"); }
-        }).setNegativeButton("Close", null).create();
-    dialog.show();
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-      try {
-        String text = repoField.getText().toString().trim();
-        String repo = text.isEmpty() ? "" : UpdateSpec.repository(text);
-        SharedPreferences.Editor edit = store.prefs.edit();
-        if (!repo.equals(store.prefs.getString("update_repo", ""))) edit.remove("update_checked");
-        edit.putString("update_repo", repo).putBoolean("update_auto", !repo.isEmpty() && launch.isChecked()).apply();
-        dialog.dismiss();
-        if (!repo.isEmpty()) checkUpdate(repo, false);
-        else toast("Update feed cleared");
-      } catch (IllegalArgumentException e) { repoField.setError(e.getMessage()); }
-    });
+    dialogBuilder().setTitle("App updates").setView(pane)
+        .setPositiveButton("Check", (d, w) -> checkUpdate(false))
+        .setNegativeButton("Close", null)
+        .show();
   }
 
   void checkOnLaunch() {
     if (!store.prefs.getBoolean("update_auto", false)) return;
-    String repo = store.prefs.getString("update_repo", "");
     long now = System.currentTimeMillis(), last = store.prefs.getLong("update_checked", 0);
-    if (!repo.isEmpty() && (now < last || now - last >= 86400000)) checkUpdate(repo, true);
+    if (now < last || now - last >= 86400000L) checkUpdate(true);
   }
 
-  void checkUpdate(String repo, boolean quiet) {
+  void checkUpdate(boolean quiet) {
     if (updateBusy || updateWorker.isShutdown()) {
       if (!quiet) toast("An update check is already running");
       return;
@@ -2570,21 +2554,21 @@ public final class FooyangActivity extends Activity {
     updateWorker.execute(() -> {
       AppUpdater.Offer found = null;
       String error = null;
-      try { found = new AppUpdater(this).check(repo); }
+      try { found = new AppUpdater(this).check(); }
       catch (Exception e) {
-        error = e instanceof IOException || e instanceof IllegalArgumentException
-            ? e.getMessage() : "The release manifest could not be read.";
+        String detail = e.getMessage();
+        error = (e instanceof IOException || e instanceof IllegalArgumentException) && detail != null
+            ? detail : "The release manifest could not be read.";
       }
       AppUpdater.Offer offer = found;
       String problem = error;
       runOnUiThread(() -> {
         updateBusy = false;
-        if (closing || !updateVisible || !repo.equals(store.prefs.getString("update_repo", ""))) return;
+        if (closing || !updateVisible) return;
         if (problem != null) { if (!quiet) toast(problem); return; }
         if (offer == null) { if (!quiet) toast("No newer update is available"); return; }
         dialogBuilder().setTitle("Fooyang " + offer.spec.versionName)
-            .setMessage("A newer build is available from " + repo
-                + ". The app checks the download and signing certificate before Android installs it.")
+            .setMessage("A newer Fooyang release is available. The app checks the download and signing certificate before Android installs it.")
             .setPositiveButton("Download", (d, w) -> downloadUpdate(offer))
             .setNegativeButton("Later", null).show();
       });

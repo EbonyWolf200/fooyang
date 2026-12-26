@@ -27,9 +27,9 @@ final class AppUpdater {
     Offer(UpdateSpec spec, URI asset) { this.spec = spec; this.asset = asset; }
   }
 
-  Offer check(String inputRepo) throws Exception {
-    String repo = UpdateSpec.repository(inputRepo);
-    URI manifest = URI.create("https://github.com/" + repo + "/releases/latest/download/" + UpdateSpec.MANIFEST);
+  Offer check() throws Exception {
+    String repo = UpdateSpec.OFFICIAL_REPOSITORY;
+    URI manifest = UpdateSpec.latestManifest();
     String[] tag = {null};
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     fetch(manifest, LIMIT_MANIFEST, bytes, null, (uri) -> {

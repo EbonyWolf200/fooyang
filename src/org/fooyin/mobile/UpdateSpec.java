@@ -6,6 +6,11 @@ import java.util.Locale;
 /** Validates untrusted release metadata before downloading an APK. */
 final class UpdateSpec {
   static final long MAX_BYTES = 32L * 1024 * 1024;
+  static final String OFFICIAL_REPOSITORY = "EbonyWolf200/fooyang";
+  static URI latestManifest() {
+    return URI.create("https://github.com/" + OFFICIAL_REPOSITORY + "/releases/latest/download/" + MANIFEST);
+  }
+
   static final String MANIFEST = "fooyin-mobile-update.json";
   final long versionCode, sizeBytes;
   final String versionName, apk, sha256;
