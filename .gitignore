@@ -1,0 +1,9 @@
+/build/
+/local.properties
+/reviewed-release/
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.apk
+upstream-review.json

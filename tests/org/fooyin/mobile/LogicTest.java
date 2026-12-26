@@ -1,0 +1,175 @@
+package org.fooyin.mobile;
+
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+
+public final class LogicTest {
+  static void check(boolean ok, String msg) {
+    if (!ok) throw new AssertionError(msg);
+  }
+
+  static void near(double actual, double expected, String msg) {
+    check(Math.abs(actual - expected) < 1e-6, msg + ": " + actual);
+  }
+
+  static void le(ByteArrayOutputStream out, int n) {
+    out.write(n & 255);
+    out.write((n >> 8) & 255);
+    out.write((n >> 16) & 255);
+    out.write((n >> 24) & 255);
+  }
+
+  public static void main(String[] args) throws Exception {
+    Track t =
+        new Track(
+            "",
+            "Alpha",
+            "Artist",
+            "Album",
+            "Album artist",
+            "Rock",
+            "folder",
+            "file.flac",
+            "audio/flac",
+            120000,
+            1,
+            3,
+            2025);
+    check(
+        FooyinLogic.format("%artist% — $num(%tracknumber%,2) %title%", t)
+            .equals("Artist — 03 Alpha"),
+        "format");
+    check(
+        FooyinLogic.format("$upper($if2(%unsupported%,%title%))", t).equals("ALPHA"),
+        "nested format");
+    check(FooyinLogic.format("$replace(%title%,Alpha,Beta)", t).equals("Beta"), "replace");
+    FooyinLogic.Gain g = new FooyinLogic.Gain();
+    g.tag("REPLAYGAIN_TRACK_GAIN", "-6.0 dB");
+    g.tag("REPLAYGAIN_ALBUM_GAIN", "-4 dB");
+    g.tag("REPLAYGAIN_TRACK_PEAK", "0.99");
+    near(
+        FooyinLogic.gain(g, "Track", false, true, true, 0, 0),
+        Math.pow(10, -6 / 20.0),
+        "track gain");
+    near(
+        FooyinLogic.gain(g, "Playback order", false, true, true, 0, 0),
+        Math.pow(10, -4 / 20.0),
+        "album selection");
+    near(
+        FooyinLogic.gain(g, "Playback order", true, true, true, 0, 0),
+        Math.pow(10, -6 / 20.0),
+        "shuffle selection");
+    near(FooyinLogic.gain(g, "Off", false, true, true, 0, 0), 1, "off");
+    near(FooyinLogic.gain(g, "Track", false, true, true, 12, 0), 1 / .99, "clipping");
+    ArrayList<Integer> shuffle = FooyinLogic.shuffle(32, 10, new Random(42));
+    check(
+        shuffle.get(0) == 10 && new HashSet<>(shuffle).size() == 32,
+        "shuffle anchor + permutation");
+    check(FooyinLogic.restoreOrder(FooyinLogic.encodeOrder(shuffle), 32).equals(shuffle),
+        "shuffle order survives reload");
+    check(FooyinLogic.restoreOrder("0,0", 2).isEmpty(), "duplicate queue indexes rejected");
+    check(FooyinLogic.restoreOrder("0,2", 2).isEmpty(), "out-of-range queue indexes rejected");
+    ArrayList<Integer> order = new ArrayList<>(Arrays.asList(3, 1, 0, 2, 4));
+    FooyinLogic.removeFromOrder(order, 1);
+    check(order.equals(Arrays.asList(2, 0, 1, 3)), "remove preserves shuffle order");
+    check(FooyinLogic.coverFit(580, 387, 310, 72, 242) == 193, "cover shrinks to fit");
+    check(FooyinLogic.coverFit(900, 387, 310, 72, 242) == 242, "cover stays bounded");
+    check(FooyinLogic.coverFit(410, 387, 310, 72, 242) == 72, "allow access via scrolling in short windows");
+    check(FooyinLogic.coverFit(800, 387, 150, 72, 242) == 150, "cover respects available width");
+    String sha = new String(new char[64]).replace('\0', 'a');
+    UpdateSpec release = new UpdateSpec(6, "0.1.5-alpha", "fooyin-mobile-v0.1.5-alpha.apk", sha, 1000);
+    check(UpdateSpec.newer(release.versionCode, 5) && !UpdateSpec.newer(5, 5)
+        && !UpdateSpec.newer(4, 5), "update upgrade only");
+    check(UpdateSpec.repository(" https://github.com/owner/repo/ ").equals("owner/repo"), "normalize feed");
+    java.net.URI redirect = java.net.URI.create("https://github.com/Owner/Repo/releases/download/v0.1.5-alpha/" + UpdateSpec.MANIFEST);
+    check("v0.1.5-alpha".equals(UpdateSpec.releaseTag("owner/repo", redirect)), "pin manifest release");
+    check(UpdateSpec.releaseTag("owner/repo", java.net.URI.create(
+        "https://github.com/owner/repo/releases/download/" + UpdateSpec.MANIFEST)) == null, "reject empty release tag");
+    check(UpdateSpec.pinnedAsset("owner/repo", "v0.1.5-alpha", release.apk).getPath()
+        .endsWith("/releases/download/v0.1.5-alpha/" + release.apk), "bind APK to the manifest release");
+    check(UpdateSpec.allowedTransfer(java.net.URI.create("https://release-assets.githubusercontent.com/path")),
+        "permit GitHub CDN");
+    check(!UpdateSpec.allowedTransfer(java.net.URI.create("https://github.com.invalid/path"))
+        && !UpdateSpec.allowedTransfer(java.net.URI.create("http://github.com/path"))
+        && !UpdateSpec.allowedTransfer(java.net.URI.create("https://user@github.com/path")), "reject unsafe transfer redirects");
+    try { UpdateSpec.repository("owner/../repo"); throw new AssertionError("unsafe repository"); }
+    catch (IllegalArgumentException expected) {}
+    try {
+      new UpdateSpec(6, "0.1.5-alpha", "../bad.apk", sha, 1000);
+      throw new AssertionError("unsafe package path");
+    } catch (IllegalArgumentException expected) {}
+    try {
+      new UpdateSpec(6, release.versionName, release.apk, sha, UpdateSpec.MAX_BYTES + 1);
+      throw new AssertionError("oversize APK");
+    } catch (IllegalArgumentException expected) {}
+    for (int rate : new int[]{44100, 48000, 96000}) {
+      LoudnessMeter tone = new LoudnessMeter(rate, 1);
+      LoudnessMeter quieter = new LoudnessMeter(rate, 1);
+      LoudnessMeter stereo = new LoudnessMeter(rate, 2);
+      LoudnessMeter empty = new LoudnessMeter(rate, 1);
+      for (int i = 0; i < rate; i++) {
+        double value = Math.sin(2 * Math.PI * 1000 * i / rate);
+        tone.frame(value, 0);
+        quieter.frame(value / 2, 0);
+        stereo.frame(value, value);
+        empty.frame(0, 0);
+      }
+      check(Math.abs(tone.lufs() + 3.01) < .08, "BS.1770 reference tone at " + rate + ": " + tone.lufs());
+      near(tone.lufs() - quieter.lufs(), 20 * Math.log10(2), "gain tracks level differences");
+      near(stereo.lufs() - tone.lufs(), 10 * Math.log10(2), "stereo energy weighting");
+      check(Double.isNaN(empty.lufs()), "silence yields no gain");
+      check(tone.peak > .99 && quieter.peak > .49 && quieter.peak <= .5, "sample peak");
+    }
+    ByteArrayOutputStream v = new ByteArrayOutputStream();
+    le(v, 0);
+    le(v, 2);
+    for (String field :
+        Arrays.asList("REPLAYGAIN_TRACK_GAIN=-7.5 dB", "REPLAYGAIN_TRACK_PEAK=0.88")) {
+      byte[] bytes = field.getBytes(StandardCharsets.UTF_8);
+      le(v, bytes.length);
+      v.write(bytes);
+    }
+    byte[] block = v.toByteArray();
+    ByteArrayOutputStream flac = new ByteArrayOutputStream();
+    flac.write(
+        new byte[] {
+          'f',
+          'L',
+          'a',
+          'C',
+          (byte) 0x84,
+          (byte) (block.length >> 16),
+          (byte) (block.length >> 8),
+          (byte) block.length
+        });
+    flac.write(block);
+    FooyinLogic.Gain fromFlac = new FooyinLogic.Gain();
+    TagReader.read(new ByteArrayInputStream(flac.toByteArray()), fromFlac);
+    near(fromFlac.trackGain, -7.5, "FLAC gain");
+    near(fromFlac.trackPeak, .88, "FLAC peak");
+    ByteArrayOutputStream body = new ByteArrayOutputStream();
+    byte[] val = "REPLAYGAIN_ALBUM_GAIN\0-8.0 dB".getBytes(StandardCharsets.UTF_8);
+    int length = val.length + 1;
+    body.write(new byte[] {'T', 'X', 'X', 'X', 0, 0, 0, (byte) length, 0, 0, 3});
+    body.write(val);
+    byte[] frame = body.toByteArray();
+    ByteArrayOutputStream id3 = new ByteArrayOutputStream();
+    id3.write(new byte[] {'I', 'D', '3', 3, 0, 0, 0, 0, 0, (byte) frame.length});
+    id3.write(frame);
+    FooyinLogic.Gain fromId3 = new FooyinLogic.Gain();
+    TagReader.read(new ByteArrayInputStream(id3.toByteArray()), fromId3);
+    near(fromId3.albumGain, -8, "ID3 gain");
+    List<Lyrics.Line> lyrics =
+        Lyrics.parse("[offset:100]\n[00:01.25][00:02.00]First\n[00:03.005]Next");
+    check(
+        lyrics.size() == 3
+            && lyrics.get(0).millis == 1350
+            && Lyrics.current(lyrics, 2100) == 1
+            && Lyrics.current(lyrics, 3105) == 2,
+        "LRC timing and offset");
+    System.out.println(
+        "PASS: format, nested format, replace, ReplayGain source/clip/order, shuffle order, update validation, loudness and sample peak, FLAC"
+            + " and ID3 tag parsing, LRC synchronization");
+  }
+}

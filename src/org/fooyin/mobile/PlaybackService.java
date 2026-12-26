@@ -1,0 +1,885 @@
+package org.fooyin.mobile;
+
+import android.app.*;
+import android.content.*;
+import android.media.*;
+import android.media.audiofx.Equalizer;
+import android.media.session.*;
+import android.os.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+public final class PlaybackService extends Service {
+  static final String ACTION = "org.fooyin.mobile.PLAYBACK";
+  private final IBinder binder = new LocalBinder();
+
+  class LocalBinder extends Binder {
+    PlaybackService get() {
+      return PlaybackService.this;
+    }
+  }
+
+  LibraryStore store;
+  ArrayList<Track> queue = new ArrayList<>();
+  ArrayList<Integer> order = new ArrayList<>();
+  int index = -1;
+  boolean shuffle = false;
+  int repeat = 0;
+  MediaPlayer player, preloaded;
+  int preloadedIndex = -1;
+  boolean prepared, loading, wasPlayingOnLoss, started, preloadReady;
+  int resumePosition = 0;
+  String error = "";
+  MediaSession session;
+  AudioManager audio;
+  AudioFocusRequest focus;
+  Equalizer eq;
+  final Handler handler = new Handler(Looper.getMainLooper());
+  GainScanner scanner;
+  final ExecutorService autoWorker = Executors.newSingleThreadExecutor();
+  final Set<String> autoFailed = new HashSet<>();
+  Future<?> autoJob;
+  String autoUri = "";
+  int autoGeneration;
+  final ExecutorService io = Executors.newSingleThreadExecutor();
+  final Map<String, FooyinLogic.Gain> tagCache = new HashMap<>();
+  FooyinLogic.Gain currentTags = new FooyinLogic.Gain();
+  double gainScale = 1;
+  long sleepEnds = 0;
+  final Runnable sleepAction =
+      () -> {
+        sleepEnds = 0;
+        pause();
+      };
+  final BroadcastReceiver noisy =
+      new BroadcastReceiver() {
+        public void onReceive(Context c, Intent i) {
+          pause();
+        }
+      };
+  final Runnable persistTick =
+      new Runnable() {
+        public void run() {
+          if (isPlaying()) savePosition();
+          handler.postDelayed(this, 5000);
+        }
+      };
+
+  @Override
+  public void onCreate() {
+    super.onCreate();
+    store = new LibraryStore(this);
+    scanner = new GainScanner(this);
+    queue = store.readTracks("queue");
+    index = store.prefs.getInt("queue_index", -1);
+    if (index < 0 || index >= queue.size()) index = queue.isEmpty() ? -1 : 0;
+    resumePosition = store.prefs.getInt("queue_pos", 0);
+    shuffle = store.prefs.getBoolean("shuffle", false);
+    repeat = store.prefs.getInt("repeat", 0);
+    order = shuffle ? FooyinLogic.restoreOrder(store.prefs.getString("queue_order", ""), queue.size())
+                    : new ArrayList<Integer>();
+    if (order.isEmpty()) reorder();
+    audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+    focus =
+        new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs())
+            .setOnAudioFocusChangeListener(this::focusChanged, handler)
+            .setWillPauseWhenDucked(false)
+            .build();
+    NotificationManager nm = getSystemService(NotificationManager.class);
+    nm.createNotificationChannel(
+        new NotificationChannel("playback", "Music playback", NotificationManager.IMPORTANCE_LOW));
+    session = new MediaSession(this, "Fooyang");
+    session.setFlags(
+        MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+    session.setCallback(
+        new MediaSession.Callback() {
+          public void onPlay() {
+            play();
+          }
+
+          public void onPause() {
+            pause();
+          }
+
+          public void onStop() {
+            stopPlayback();
+          }
+
+          public void onSkipToNext() {
+            next(true);
+          }
+
+          public void onSkipToPrevious() {
+            previous();
+          }
+
+          public void onSeekTo(long pos) {
+            seek((int) pos);
+          }
+        });
+    session.setActive(true);
+    IntentFilter f = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+    if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, f, Context.RECEIVER_NOT_EXPORTED);
+    else registerReceiver(noisy, f);
+    handler.post(persistTick);
+    updateSession();
+  }
+
+  static AudioAttributes attrs() {
+    return new AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build();
+  }
+
+  @Override
+  public IBinder onBind(Intent i) {
+    return binder;
+  }
+
+  @Override
+  public int onStartCommand(Intent i, int flags, int startId) {
+    started = true;
+    if (i != null) {
+      String a = i.getAction();
+      if ("play".equals(a)) play();
+      else if ("pause".equals(a)) pause();
+      else if ("next".equals(a)) next(true);
+      else if ("prev".equals(a)) previous();
+      else if ("stop".equals(a)) stopPlayback();
+    }
+    return START_NOT_STICKY;
+  }
+
+  Track current() {
+    return index >= 0 && index < queue.size() ? queue.get(index) : null;
+  }
+
+  boolean isPlaying() {
+    try {
+      return player != null && prepared && player.isPlaying();
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  int position() {
+    try {
+      return prepared && player != null ? player.getCurrentPosition() : resumePosition;
+    } catch (Exception e) {
+      return resumePosition;
+    }
+  }
+
+  int duration() {
+    try {
+      if (prepared && player != null) return player.getDuration();
+    } catch (Exception ignored) {
+    }
+    Track t = current();
+    return t == null ? 0 : (int) Math.min(Integer.MAX_VALUE, t.duration);
+  }
+
+  void replaceQueue(List<Track> list, int selected) {
+    if (list.isEmpty() || selected < 0 || selected >= list.size()) return;
+    queue = new ArrayList<>(list);
+    index = selected;
+    reorder();
+    load(index, 0, true);
+    saveQueue();
+  }
+
+  void enqueue(Track t, boolean playNext) {
+    int where = playNext && index >= 0 ? index + 1 : queue.size();
+    queue.add(where, t);
+    if (index < 0) {
+      index = 0;
+      resumePosition = 0;
+      reorder();
+    } else if (shuffle) {
+      for (int j = 0; j < order.size(); j++)
+        if (order.get(j) >= where) order.set(j, order.get(j) + 1);
+      if (playNext) order.add(order.indexOf(index) + 1, where);
+      else order.add(where);
+    } else reorder();
+    saveQueue();
+    rebuildPreload();
+    changed();
+  }
+
+  void remove(int at) {
+    if (at < 0 || at >= queue.size()) return;
+    int replacement = at == index ? nextIndex(true) : index;
+    if (replacement == index && at == index) replacement = -1;
+    int oldPosition = order.indexOf(at);
+    if (at == index && replacement < 0 && oldPosition > 0)
+      replacement = order.get(oldPosition - 1);
+    boolean currentRemoved = at == index;
+    boolean active = isPlaying() || loading;
+    queue.remove(at);
+    FooyinLogic.removeFromOrder(order, at);
+    index = replacement > at ? replacement - 1 : replacement;
+    if (queue.isEmpty()) {
+      index = -1;
+      stopPlayback();
+    } else if (currentRemoved) {
+      if (index < 0) index = order.get(0);
+      load(index, 0, active);
+    } else rebuildPreload();
+    saveQueue();
+    changed();
+  }
+
+  void clearQueue() {
+    queue.clear();
+    index = -1;
+    order.clear();
+    stopPlayback();
+    saveQueue();
+    changed();
+  }
+
+  void reorder() {
+    order.clear();
+    if (shuffle) order = FooyinLogic.shuffle(queue.size(), index, new Random());
+    else for (int i = 0; i < queue.size(); i++) order.add(i);
+  }
+
+  void toggleShuffle() {
+    shuffle = !shuffle;
+    reorder();
+    saveQueue();
+    applyGain();
+    rebuildPreload();
+    changed();
+  }
+
+  void cycleRepeat() {
+    repeat = (repeat + 1) % 3;
+    store.prefs.edit().putInt("repeat", repeat).apply();
+    rebuildPreload();
+    changed();
+  }
+
+  int nextIndex(boolean manual) {
+    if (queue.isEmpty() || index < 0) return -1;
+    if (repeat == 2 && !manual) return index;
+    int at = order.indexOf(index);
+    if (at >= 0 && at + 1 < order.size()) return order.get(at + 1);
+    return repeat == 1 || (manual && repeat == 2) ? order.get(0) : -1;
+  }
+
+  void next(boolean manual) {
+    int n = nextIndex(manual);
+    if (n < 0) {
+      if (!manual) {
+        pause();
+        resumePosition = 0;
+        seek(0);
+        savePosition();
+      }
+      return;
+    }
+    load(n, 0, true);
+    saveQueue();
+  }
+
+  void previous() {
+    if (position() > 3000) {
+      seek(0);
+      return;
+    }
+    int at = order.indexOf(index);
+    if (at > 0) {
+      load(order.get(at - 1), 0, true);
+      saveQueue();
+    } else seek(0);
+  }
+
+  void select(int i) {
+    if (i >= 0 && i < queue.size()) {
+      load(i, 0, true);
+      saveQueue();
+    }
+  }
+
+  void play() {
+    if (current() == null) return;
+    error = "";
+    if (loading) return;
+    if (player == null || !prepared) {
+      load(index, resumePosition, true);
+      return;
+    }
+    if (!ensureForeground()) return;
+    if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+      error = "Audio focus unavailable";
+      changed();
+      return;
+    }
+    try {
+      player.start();
+      refreshAutoScan();
+      rebuildPreload();
+    } catch (Exception e) {
+      error = "Unable to start playback";
+    }
+    changed();
+  }
+
+  void pause() {
+    wasPlayingOnLoss = false;
+    if (loading) {
+      releasePlayer();
+      loading = false;
+    }
+    try {
+      if (player != null && prepared && player.isPlaying()) player.pause();
+    } catch (Exception ignored) {
+    }
+    savePosition();
+    audio.abandonAudioFocusRequest(focus);
+    changed();
+  }
+
+  void toggle() {
+    if (isPlaying() || loading) pause();
+    else play();
+  }
+
+  void stopPlayback() {
+    cancelAutoScan();
+    releasePlayer();
+    prepared = false;
+    loading = false;
+    resumePosition = 0;
+    audio.abandonAudioFocusRequest(focus);
+    savePosition();
+    stopForeground(STOP_FOREGROUND_REMOVE);
+    started = false;
+    stopSelf();
+    updateSession();
+    broadcast();
+  }
+
+  void seek(int pos) {
+    resumePosition = Math.max(0, Math.min(duration(), pos));
+    try {
+      if (prepared && player != null) player.seekTo(resumePosition, MediaPlayer.SEEK_CLOSEST);
+    } catch (Exception ignored) {
+    }
+    savePosition();
+    changed();
+  }
+
+  private void load(int i, int pos, boolean auto) {
+    cancelAutoScan();
+    releasePlayer();
+    index = i;
+    resumePosition = Math.max(0, pos);
+    error = "";
+    currentTags = new FooyinLogic.Gain();
+    gainScale = 1;
+    Track t = current();
+    if (t == null) {
+      changed();
+      return;
+    }
+    if (!auto) {
+      changed();
+      return;
+    }
+    if (!ensureForeground()) {
+      changed();
+      return;
+    }
+    loading = true;
+    prepared = false;
+    MediaPlayer mp = new MediaPlayer();
+    player = mp;
+    try {
+      mp.setAudioAttributes(attrs());
+      mp.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
+      mp.setDataSource(this, t.contentUri());
+      mp.setOnPreparedListener(
+          p -> {
+            if (player != p) return;
+            prepared = true;
+            loading = false;
+            setupEq();
+            applyGain();
+            if (resumePosition > 0)
+              p.seekTo(Math.min(resumePosition, p.getDuration()), MediaPlayer.SEEK_CLOSEST);
+            if (audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+              p.start();
+              refreshAutoScan();
+              applySpeed();
+              store.played(t);
+            } else error = "Audio focus unavailable";
+            rebuildPreload();
+            changed();
+          });
+      mp.setOnCompletionListener(this::completed);
+      mp.setOnErrorListener(
+          (p, w, x) -> {
+            if (p == player) {
+              error = "Cannot play this file (" + w + "/" + x + ")";
+              releasePlayer();
+              loading = false;
+              changed();
+            }
+            return true;
+          });
+      mp.prepareAsync();
+      fetchTags(t, mp);
+    } catch (Exception e) {
+      error = "Cannot open: " + t.name;
+      releasePlayer();
+      loading = false;
+      changed();
+    }
+    changed();
+  }
+
+  private void fetchTags(Track t, MediaPlayer mp) {
+    FooyinLogic.Gain cached = tagCache.get(t.uri);
+    if (cached != null) {
+      if (player == mp) {
+        currentTags = cached;
+        applyGain();
+        refreshAutoScan();
+      }
+      return;
+    }
+    io.execute(
+        () -> {
+          FooyinLogic.Gain g = TagReader.read(this, t);
+          handler.post(
+              () -> {
+                tagCache.put(t.uri, g);
+                if (player == mp) {
+                  currentTags = g;
+                  applyGain();
+                  refreshAutoScan();
+                  changed();
+                }
+              });
+        });
+  }
+
+  private void completed(MediaPlayer p) {
+    if (p != player) return;
+    int n = nextIndex(false);
+    if (n >= 0 && preloaded != null && preloadReady && preloadedIndex == n) {
+      MediaPlayer old = player;
+      player = preloaded;
+      preloaded = null;
+      preloadedIndex = -1;
+      preloadReady = false;
+      old.release();
+      index = n;
+      resumePosition = 0;
+      prepared = true;
+      loading = false;
+      currentTags = tagCache.getOrDefault(current().uri, new FooyinLogic.Gain());
+      setupEq();
+      applyGain();
+      player.setOnCompletionListener(this::completed);
+      MediaPlayer now = player;
+      now.setOnErrorListener(
+          (q, w, x) -> {
+            if (q == player) {
+              error = "Playback error";
+              releasePlayer();
+              changed();
+            }
+            return true;
+          });
+      if (!isPlaying())
+        try {
+          player.start();
+        } catch (Exception ignored) {
+        }
+      applySpeed();
+      store.played(current());
+      refreshAutoScan();
+      saveQueue();
+      rebuildPreload();
+      changed();
+    } else next(false);
+  }
+
+  private void detachPreload() {
+    if (player != null && prepared)
+      try {
+        player.setNextMediaPlayer(null);
+      } catch (Exception ignored) {
+      }
+    if (preloaded != null) {
+      try {
+        preloaded.release();
+      } catch (Exception ignored) {
+      }
+      preloaded = null;
+    }
+    preloadedIndex = -1;
+    preloadReady = false;
+  }
+
+  void rebuildPreload() {
+    detachPreload();
+    if (player == null
+        || !prepared
+        || !store.prefs.getBoolean("preload", true)
+        || store.prefs.getFloat("speed", 1f) != 1f
+        || store.prefs.getFloat("pitch", 1f) != 1f) return;
+    int n = nextIndex(false);
+    if (n < 0 || n == index) return;
+    Track t = queue.get(n);
+    try {
+      MediaPlayer p = new MediaPlayer();
+      preloaded = p;
+      preloadedIndex = n;
+      p.setAudioAttributes(attrs());
+      p.setAudioSessionId(player.getAudioSessionId());
+      p.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
+      p.setDataSource(this, t.contentUri());
+      p.setOnPreparedListener(
+          q -> {
+            if (preloaded != q || player == null || !prepared) return;
+            preloadReady = true;
+            applyPreloadGain();
+            try {
+              player.setNextMediaPlayer(q);
+            } catch (Exception ignored) {
+              detachPreload();
+            }
+          });
+      p.setOnErrorListener(
+          (q, w, x) -> {
+            if (q == preloaded) detachPreload();
+            return true;
+          });
+      p.prepareAsync();
+      if (!tagCache.containsKey(t.uri))
+        io.execute(
+            () -> {
+              FooyinLogic.Gain g = TagReader.read(this, t);
+              handler.post(
+                  () -> {
+                    tagCache.put(t.uri, g);
+                    if (current() != null && current().uri.equals(t.uri)) {
+                      currentTags = g;
+                      applyGain();
+                      refreshAutoScan();
+                      changed();
+                    } else applyPreloadGain();
+                  });
+            });
+    } catch (Exception e) {
+      detachPreload();
+    }
+  }
+
+  void applyPreloadGain() {
+    if (preloaded != null && preloadReady && preloadedIndex >= 0 && preloadedIndex < queue.size()) {
+      Track t = queue.get(preloadedIndex);
+      float vol = volume(scanner.effective(t, tagCache.getOrDefault(t.uri, new FooyinLogic.Gain())));
+      try {
+        preloaded.setVolume(vol, vol);
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  private void releasePlayer() {
+    detachPreload();
+    if (eq != null) {
+      try {
+        eq.release();
+      } catch (Exception ignored) {
+      }
+      eq = null;
+    }
+    if (player != null) {
+      try {
+        player.release();
+      } catch (Exception ignored) {
+      }
+      player = null;
+    }
+    prepared = false;
+    loading = false;
+  }
+
+  void cancelAutoScan() {
+    autoGeneration++;
+    if (autoJob != null) autoJob.cancel(true);
+    autoJob = null;
+    autoUri = "";
+  }
+
+  void refreshAutoScan() {
+    Track t = current();
+    if (!store.prefs.getBoolean("rg_auto", false) || t == null) {
+      cancelAutoScan();
+      return;
+    }
+    if (autoUri.equals(t.uri)) return;
+    if (autoJob != null) cancelAutoScan();
+    if (!isPlaying() || autoWorker.isShutdown() || autoFailed.contains(t.uri)) return;
+    FooyinLogic.Gain embedded = tagCache.get(t.uri);
+    if (embedded == null || embedded.trackGain != null || scanner.measured(t)) return;
+    int generation = ++autoGeneration;
+    autoUri = t.uri;
+    autoJob = autoWorker.submit(() -> {
+      android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+      int result;
+      try { result = scanner.scan(t, embedded); }
+      catch (CancellationException e) { return; }
+      handler.post(() -> {
+        if (generation != autoGeneration) return;
+        autoJob = null;
+        autoUri = "";
+        if (result == GainScanner.UNAVAILABLE) autoFailed.add(t.uri);
+        applyGain();
+        changed();
+      });
+    });
+  }
+
+  FooyinLogic.Gain effectiveTags() {
+    return scanner.effective(current(), currentTags);
+  }
+
+  void applyGain() {
+    FooyinLogic.Gain effective = effectiveTags();
+    gainScale = scale(effective);
+    float v = volume(effective);
+    try {
+      if (player != null) player.setVolume(v, v);
+    } catch (Exception ignored) {
+    }
+    applyPreloadGain();
+  }
+
+  private double scale(FooyinLogic.Gain tags) {
+    return FooyinLogic.gain(
+        tags,
+        store.prefs.getString("rg_mode", "Off"),
+        shuffle,
+        store.prefs.getBoolean("rg_apply", true),
+        store.prefs.getBoolean("rg_clip", true),
+        store.prefs.getFloat("rg_preamp", 0),
+        store.prefs.getFloat("rg_untagged", 0));
+  }
+
+  private float volume(FooyinLogic.Gain tags) {
+    return (float) Math.max(0, Math.min(1, scale(tags)));
+  }
+
+  private void setupEq() {
+    try {
+      if (eq != null) eq.release();
+      eq = new Equalizer(0, player.getAudioSessionId());
+      applyEq();
+    } catch (Exception e) {
+      eq = null;
+    }
+  }
+
+  void setSleep(int minutes) {
+    handler.removeCallbacks(sleepAction);
+    sleepEnds = minutes == 0 ? 0 : SystemClock.elapsedRealtime() + minutes * 60000L;
+    if (minutes > 0) handler.postDelayed(sleepAction, minutes * 60000L);
+    changed();
+  }
+
+  void applySpeed() {
+    try {
+      if (player != null && prepared) {
+        boolean playing = isPlaying();
+        player.setPlaybackParams(
+            new PlaybackParams()
+                .setSpeed(store.prefs.getFloat("speed", 1f))
+                .setPitch(store.prefs.getFloat("pitch", 1f)));
+        if (!playing) player.pause();
+      }
+    } catch (Exception ignored) {
+    }
+  }
+
+  void applyEq() {
+    try {
+      if (eq != null) {
+        short[] range = eq.getBandLevelRange();
+        for (short i = 0; i < eq.getNumberOfBands(); i++) {
+          int level = store.prefs.getInt("eq_" + i, 0);
+          eq.setBandLevel(i, (short) Math.max(range[0], Math.min(range[1], level)));
+        }
+        eq.setEnabled(store.prefs.getBoolean("eq_enabled", false));
+      }
+    } catch (Exception ignored) {
+    }
+  }
+
+  private void focusChanged(int change) {
+    if (change == AudioManager.AUDIOFOCUS_LOSS) {
+      pause();
+    } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+        || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+      wasPlayingOnLoss = isPlaying();
+      if (wasPlayingOnLoss) {
+        try {
+          player.pause();
+        } catch (Exception ignored) {
+        }
+        changed();
+      }
+    } else if (change == AudioManager.AUDIOFOCUS_GAIN && wasPlayingOnLoss) {
+      wasPlayingOnLoss = false;
+      play();
+    }
+  }
+
+  void saveQueue() {
+    store.prefs.edit()
+        .putString("queue", LibraryStore.encodeTracks(queue))
+        .putString("queue_order", shuffle ? FooyinLogic.encodeOrder(order) : "")
+        .putBoolean("shuffle", shuffle)
+        .putInt("queue_index", index)
+        .putInt("queue_pos", position())
+        .apply();
+  }
+
+  void savePosition() {
+    store.prefs.edit().putInt("queue_index", index).putInt("queue_pos", position()).apply();
+  }
+
+  private PendingIntent action(String a) {
+    return PendingIntent.getService(
+        this,
+        a.hashCode(),
+        new Intent(this, PlaybackService.class).setAction(a),
+        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+  }
+
+  private PendingIntent open() {
+    return PendingIntent.getActivity(
+        this,
+        10,
+        new Intent(this, FooyangActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+  }
+
+  Notification notification() {
+    Track t = current();
+    return new Notification.Builder(this, "playback")
+        .setSmallIcon(org.fooyin.mobile.unofficial.R.drawable.ic_wolf_mono)
+        .setContentTitle(t == null ? "Fooyang" : t.title)
+        .setContentText(t == null ? "Nothing playing" : t.artist)
+        .setContentIntent(open())
+        .setVisibility(Notification.VISIBILITY_PUBLIC)
+        .setOngoing(isPlaying() || loading)
+        .setOnlyAlertOnce(true)
+        .addAction(
+            new Notification.Action.Builder(
+                    android.R.drawable.ic_media_previous, "Previous", action("prev"))
+                .build())
+        .addAction(
+            new Notification.Action.Builder(
+                    isPlaying() || loading
+                        ? android.R.drawable.ic_media_pause
+                        : android.R.drawable.ic_media_play,
+                    isPlaying() || loading ? "Pause" : "Play",
+                    action(isPlaying() || loading ? "pause" : "play"))
+                .build())
+        .addAction(
+            new Notification.Action.Builder(
+                    android.R.drawable.ic_media_next, "Next", action("next"))
+                .build())
+        .addAction(
+            new Notification.Action.Builder(
+                    android.R.drawable.ic_menu_close_clear_cancel, "Stop", action("stop"))
+                .build())
+        .setStyle(
+            new Notification.MediaStyle()
+                .setMediaSession(session.getSessionToken())
+                .setShowActionsInCompactView(0, 1, 2))
+        .build();
+  }
+
+  private boolean ensureForeground() {
+    try {
+      startForeground(44, notification());
+      started = true;
+      return true;
+    } catch (Exception e) {
+      error = "Android blocked the playback service. Open the app and try again.";
+      return false;
+    }
+  }
+
+  private void updateSession() {
+    Track t = current();
+    MediaMetadata.Builder metadata = new MediaMetadata.Builder();
+    if (t != null)
+      metadata
+          .putString(MediaMetadata.METADATA_KEY_TITLE, t.title)
+          .putString(MediaMetadata.METADATA_KEY_ARTIST, t.artist)
+          .putString(MediaMetadata.METADATA_KEY_ALBUM, t.album)
+          .putLong(MediaMetadata.METADATA_KEY_DURATION, duration());
+    session.setMetadata(metadata.build());
+    int state =
+        loading
+            ? PlaybackState.STATE_BUFFERING
+            : isPlaying()
+                ? PlaybackState.STATE_PLAYING
+                : t == null ? PlaybackState.STATE_NONE : PlaybackState.STATE_PAUSED;
+    session.setPlaybackState(
+        new PlaybackState.Builder()
+            .setActions(
+                PlaybackState.ACTION_PLAY
+                    | PlaybackState.ACTION_PAUSE
+                    | PlaybackState.ACTION_PLAY_PAUSE
+                    | PlaybackState.ACTION_STOP
+                    | PlaybackState.ACTION_SKIP_TO_NEXT
+                    | PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                    | PlaybackState.ACTION_SEEK_TO)
+            .setState(state, position(), isPlaying() ? 1f : 0f)
+            .build());
+    session.setSessionActivity(open());
+  }
+
+  private void broadcast() {
+    sendBroadcast(new Intent(ACTION).setPackage(getPackageName()));
+  }
+
+  private void changed() {
+    updateSession();
+    if (started && current() != null)
+      try {
+        getSystemService(NotificationManager.class).notify(44, notification());
+      } catch (Exception ignored) {
+      }
+    broadcast();
+  }
+
+  @Override
+  public void onDestroy() {
+    savePosition();
+    handler.removeCallbacksAndMessages(null);
+    cancelAutoScan();
+    autoWorker.shutdownNow();
+    io.shutdownNow();
+    try {
+      unregisterReceiver(noisy);
+    } catch (Exception ignored) {
+    }
+    releasePlayer();
+    audio.abandonAudioFocusRequest(focus);
+    session.release();
+    super.onDestroy();
+  }
+}

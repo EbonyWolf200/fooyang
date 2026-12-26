@@ -1,0 +1,2576 @@
+package org.fooyin.mobile;
+
+import android.Manifest;
+import android.app.*;
+import android.content.*;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaMetadataRetriever;
+import android.net.Uri;
+import android.os.*;
+import android.text.*;
+import android.util.AtomicFile;
+import android.util.LruCache;
+import android.view.*;
+import android.widget.*;
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+public final class FooyangActivity extends Activity {
+  int bg = 0xff101318,
+      panel = 0xff1b222b,
+      line = 0xff323b47,
+      fg = 0xffeef3f6,
+      muted = 0xffa6b3bf,
+      accent = 0xffa3d8ce;
+  LibraryStore store;
+  PlaybackService playback;
+  boolean bound = false, closing = false, binding = false;
+  ArrayList<Track> library = new ArrayList<>();
+  final ThreadPoolExecutor thumbWorker = new ThreadPoolExecutor(
+      2, 2, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>());
+  final LruCache<String, Bitmap> thumbnails = new LruCache<String, Bitmap>(5 * 1024 * 1024) {
+    @Override protected int sizeOf(String key, Bitmap image) { return image.getByteCount(); }
+  };
+  final LruCache<String, Boolean> missingThumbnails = new LruCache<>(700);
+  final Map<String, ArrayList<Track>> artByAlbum = new HashMap<>();
+  int thumbGeneration;
+  private static final int ALLOW_UPDATE_INSTALL = 40;
+  final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
+  boolean updateBusy, updateVisible;
+  String pendingUpdate;
+  final ExecutorService scanWorker = Executors.newSingleThreadExecutor();
+  Future<?> gainJob;
+  final ExecutorService worker = Executors.newSingleThreadExecutor();
+  final Handler handler = new Handler(Looper.getMainLooper());
+  LinearLayout root, mini;
+  TextView miniTitle,
+      miniSub,
+      miniPlay,
+      miniTime,
+      status,
+      nowTitle,
+      nowArtist,
+      nowTime,
+      nowRemain,
+      nowPlay,
+      shuffleBtn,
+      repeatBtn,
+      lyricsText;
+  ImageView art;
+  SeekBar seek;
+  boolean dragging = false;
+  String category = "Tracks",
+      group = null,
+      screen = "library",
+      sort = "Title",
+      search = "",
+      loadedArt = "";
+  ListView list;
+  Rows adapter;
+  EditText searchBox;
+  String coverPickKey;
+  TextView queueShuffle;
+  int artRequest;
+  int scanGeneration = 0;
+  boolean scanning = false;
+  static final int AUDIO = 31, IMPORT = 32, LYRICS = 33, COVER = 34;
+  String lyricsFor = "";
+  final Runnable tick =
+      new Runnable() {
+        public void run() {
+          updatePlayer();
+          handler.postDelayed(this, 500);
+        }
+      };
+  final BroadcastReceiver changed =
+      new BroadcastReceiver() {
+        public void onReceive(Context c, Intent i) {
+          updatePlayer();
+          if (screen.equals("queue")) refreshRows();
+        }
+      };
+  final ServiceConnection connection =
+      new ServiceConnection() {
+        public void onServiceConnected(ComponentName n, IBinder b) {
+          binding = false;
+          bound = true;
+          playback = ((PlaybackService.LocalBinder) b).get();
+          updatePlayer();
+          if (screen.equals("queue")) refreshRows();
+        }
+
+        public void onServiceDisconnected(ComponentName n) {
+          bound = false;
+          playback = null;
+        }
+      };
+
+  @Override
+  public void onCreate(Bundle b) {
+    super.onCreate(b);
+    coverPickKey = b == null ? null : b.getString("coverPickKey");
+    pendingUpdate = b == null ? null : b.getString("pendingUpdate");
+    store = new LibraryStore(this);
+    sort = store.prefs.getString("sort", "Title");
+    applyTheme();
+    showLibrary();
+    requestAudio();
+  }
+
+  @Override
+  public void onStart() {
+    super.onStart();
+    closing = false;
+    updateVisible = true;
+    IntentFilter f = new IntentFilter(PlaybackService.ACTION);
+    if (Build.VERSION.SDK_INT >= 33) registerReceiver(changed, f, Context.RECEIVER_NOT_EXPORTED);
+    else registerReceiver(changed, f);
+    binding = bindService(new Intent(this, PlaybackService.class), connection, BIND_AUTO_CREATE);
+    handler.post(tick);
+    if (!scanning) scan();
+    checkOnLaunch();
+  }
+
+  @Override
+  public void onStop() {
+    updateVisible = false;
+    super.onStop();
+    handler.removeCallbacks(tick);
+    try {
+      unregisterReceiver(changed);
+    } catch (Exception ignored) {
+    }
+    if (bound || binding) {
+      unbindService(connection);
+      bound = false;
+      binding = false;
+      playback = null;
+    }
+  }
+
+  @Override
+  public void onDestroy() {
+    closing = true;
+    updateWorker.shutdownNow();
+    thumbWorker.shutdownNow();
+    scanWorker.shutdownNow();
+    worker.shutdownNow();
+    super.onDestroy();
+  }
+
+  void applyTheme() {
+    String theme = store.prefs.getString("theme", "Graphite");
+    if (theme.equals("AMOLED")) {
+      bg = 0xff000000;
+      panel = 0xff111418;
+      line = 0xff2a3036;
+      fg = 0xfff1f4f6;
+      muted = 0xffa6b0b9;
+      accent = 0xffa3d8ce;
+    } else if (theme.equals("Light")) {
+      bg = 0xfff0f4f4;
+      panel = 0xffffffff;
+      line = 0xffc7d4d5;
+      fg = 0xff152224;
+      muted = 0xff576a6d;
+      accent = 0xff226d60;
+    } else {
+      bg = 0xff101318;
+      panel = 0xff1b222b;
+      line = 0xff323b47;
+      fg = 0xffeef3f6;
+      muted = 0xffa6b3bf;
+      accent = 0xffa3d8ce;
+    }
+    getWindow().setStatusBarColor(bg);
+    getWindow().setNavigationBarColor(bg);
+    getWindow()
+        .getDecorView()
+        .setSystemUiVisibility(
+            theme.equals("Light")
+                ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                : 0);
+  }
+
+  String audioPermission() {
+    return Build.VERSION.SDK_INT >= 33
+        ? Manifest.permission.READ_MEDIA_AUDIO
+        : Manifest.permission.READ_EXTERNAL_STORAGE;
+  }
+
+  void requestAudio() {
+    if (checkSelfPermission(audioPermission()) != PackageManager.PERMISSION_GRANTED)
+      requestPermissions(new String[] {audioPermission()}, AUDIO);
+    else scan();
+  }
+
+  @Override
+  public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+    super.onRequestPermissionsResult(request, permissions, results);
+    if (request == AUDIO) {
+      scan();
+      if (results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED)
+        toast("You can still add files using the file picker.");
+    }
+  }
+
+  void scan() {
+    if (worker.isShutdown()) return;
+    int gen = ++scanGeneration;
+    scanning = true;
+    if (status != null) status.setText("Scanning music…");
+    worker.execute(
+        () -> {
+          ArrayList<Track> scanned;
+          try {
+            scanned = store.scan();
+          } catch (Exception ex) {
+            scanned = store.readTracks("imports");
+          }
+          final ArrayList<Track> result = scanned;
+          runOnUiThread(
+              () -> {
+                if (closing || gen != scanGeneration) return;
+                library = result;
+                artByAlbum.clear();
+                for (Track t : library) {
+                  if (t.album.equals("Unknown album")) continue;
+                  ArrayList<Track> group = artByAlbum.computeIfAbsent(t.albumKey(), ignored -> new ArrayList<>());
+                  if (group.size() < 5) group.add(t);
+                }
+                invalidateThumbs();
+                scanning = false;
+                if (screen.equals("library")) refreshRows();
+              });
+        });
+  }
+
+  int dp(float n) {
+    return (int) (n * getResources().getDisplayMetrics().density + .5f);
+  }
+
+  GradientDrawable round(int color, int radius) {
+    GradientDrawable d = new GradientDrawable();
+    d.setColor(color);
+    d.setCornerRadius(dp(radius));
+    return d;
+  }
+
+  LinearLayout column() {
+    LinearLayout v = new LinearLayout(this);
+    v.setOrientation(LinearLayout.VERTICAL);
+    return v;
+  }
+
+  LinearLayout row() {
+    LinearLayout v = new LinearLayout(this);
+    v.setGravity(Gravity.CENTER_VERTICAL);
+    return v;
+  }
+
+  TextView txt(String s, int size, int color) {
+    TextView t = new TextView(this);
+    t.setText(s);
+    t.setTextSize(size);
+    t.setTextColor(color);
+    t.setGravity(Gravity.CENTER_VERTICAL);
+    t.setIncludeFontPadding(true);
+    return t;
+  }
+
+  TextView button(String s, Runnable callback) {
+    TextView t = txt(s, 13, accent);
+    t.setGravity(Gravity.CENTER);
+    t.setPadding(dp(12), dp(9), dp(12), dp(9));
+    t.setMinHeight(dp(44));
+    t.setBackground(round(panel, 12));
+    t.setOnClickListener(v -> callback.run());
+    return t;
+  }
+
+  void add(LinearLayout l, View v, int width, int height) {
+    l.addView(
+        v,
+        new LinearLayout.LayoutParams(
+            width < 0 ? width : dp(width), height < 0 ? height : dp(height)));
+  }
+
+  void space(LinearLayout l, int size) {
+    View v = new View(this);
+    if (l.getOrientation() == LinearLayout.VERTICAL) add(l, v, -1, size);
+    else add(l, v, size, 1);
+  }
+
+  void weight(LinearLayout l, View v) {
+    if (l.getOrientation() == LinearLayout.VERTICAL)
+      l.addView(v, new LinearLayout.LayoutParams(-1, 0, 1));
+    else l.addView(v, new LinearLayout.LayoutParams(0, -2, 1));
+  }
+
+  @Override
+  protected void onSaveInstanceState(Bundle state) {
+    super.onSaveInstanceState(state);
+    state.putString("coverPickKey", coverPickKey);
+    state.putString("pendingUpdate", pendingUpdate);
+  }
+
+  void base(String page) {
+    screen = page;
+    thumbWorker.getQueue().clear();
+    miniTitle =
+        miniSub =
+            miniPlay =
+                miniTime =
+                    nowTitle =
+                        nowArtist =
+                            nowTime =
+                                nowRemain = nowPlay = shuffleBtn = repeatBtn = lyricsText = null;
+    art = null;
+    seek = null;
+    loadedArt = "";
+    artRequest++;
+    queueShuffle = null;
+    dragging = false;
+    list = null;
+    adapter = null;
+    status = null;
+    root = column();
+    root.setBackgroundColor(bg);
+    root.setPadding(dp(16), dp(8), dp(16), dp(10));
+    setContentView(root);
+    if (Build.VERSION.SDK_INT >= 30)
+      root.setOnApplyWindowInsetsListener(
+          (v, insets) -> {
+            android.graphics.Insets b =
+                insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            v.setPadding(dp(16) + b.left, dp(8) + b.top, dp(16) + b.right, dp(10) + b.bottom);
+            return insets;
+          });
+    root.requestApplyInsets();
+  }
+
+  void header(String name, boolean back) {
+    LinearLayout h = row();
+    if (back) {
+      add(h, button("‹", () -> showLibrary()), 44, 44);
+      space(h, 10);
+    }
+    LinearLayout titles = column();
+    TextView a = txt(name, 26, fg);
+    a.setTypeface(null, Typeface.BOLD);
+    add(titles, a, -1, -2);
+    if (name.equals("Fooyang")) add(titles, txt("MOBILE  /  ALPHA", 10, muted), -1, -2);
+    weight(h, titles);
+    if (name.equals("Fooyang")) {
+      add(h, button("⚙", this::showSettings), 48, 44);
+      space(h, 6);
+      add(h, button("⋮", this::libraryMenu), 48, 44);
+    }
+    add(root, h, -1, -2);
+    space(root, 10);
+  }
+
+  void showLibrary() {
+    base("library");
+    header("Fooyang", false);
+    HorizontalScrollView h = new HorizontalScrollView(this);
+    h.setHorizontalScrollBarEnabled(false);
+    LinearLayout tabs = row();
+    for (String cat :
+        new String[] {
+          "Tracks", "Albums", "Artists", "Album artists", "Folders", "Genres", "Playlists"
+        }) {
+      TextView b =
+          button(
+              cat,
+              () -> {
+                category = cat;
+                group = null;
+                search = "";
+                showLibrary();
+              });
+      if (cat.equals(category)) {
+        b.setBackground(round(accent, 12));
+        b.setTextColor(bg);
+      }
+      add(tabs, b, -2, 44);
+      space(tabs, 6);
+    }
+    h.addView(tabs);
+    add(root, h, -1, 46);
+    space(root, 6);
+    LinearLayout searchRow = row();
+    searchBox = new EditText(this);
+    searchBox.setSingleLine();
+    searchBox.setTextColor(fg);
+    searchBox.setHintTextColor(muted);
+    searchBox.setTextSize(15);
+    searchBox.setHint("Search music");
+    searchBox.setText(search);
+    searchBox.setPadding(dp(12), dp(7), dp(12), dp(7));
+    searchBox.setBackground(round(panel, 12));
+    searchBox.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+    weight(searchRow, searchBox);
+    space(searchRow, 8);
+    add(searchRow, button("Sort", this::sortMenu), 58, 44);
+    add(root, searchRow, -1, -2);
+    searchBox.addTextChangedListener(
+        new TextWatcher() {
+          public void beforeTextChanged(CharSequence s, int st, int c, int a) {}
+
+          public void onTextChanged(CharSequence s, int st, int before, int count) {
+            search = s.toString();
+            refreshRows();
+          }
+
+          public void afterTextChanged(Editable e) {}
+        });
+    root.setFocusableInTouchMode(true);
+    root.requestFocus();
+    if (group != null) {
+      LinearLayout g = row();
+      add(
+          g,
+          button(
+              "‹",
+              () -> {
+                group = null;
+                search = "";
+                showLibrary();
+              }),
+          44,
+          44);
+      space(g, 8);
+      TextView gt = txt(displayGroup(group), 18, fg);
+      gt.setMaxLines(2);
+      weight(g, gt);
+      add(g, button("Play all", () -> playVisible(false)), 76, 44);
+      add(root, g, -1, -2);
+    }
+    LinearLayout info = row();
+    status = txt("Scanning music…", 12, muted);
+    weight(info, status);
+    add(info, button("Shuffle all", () -> playVisible(true)), 100, 40);
+    add(root, info, -1, -2);
+    list = new ListView(this);
+    list.setDivider(null);
+    list.setCacheColorHint(Color.TRANSPARENT);
+    list.setPadding(0, dp(3), 0, dp(4));
+    adapter = new Rows();
+    list.setAdapter(adapter);
+    weight(root, list);
+    list.setOnItemClickListener((p, v, pos, id) -> selectRow(adapter.items.get(pos)));
+    list.setOnItemLongClickListener(
+        (p, v, pos, id) -> {
+          longRow(adapter.items.get(pos));
+          return true;
+        });
+    buildMini();
+    refreshRows();
+    updatePlayer();
+  }
+
+  void buildMini() {
+    space(root, 6);
+    mini = row();
+    mini.setBackground(round(panel, 16));
+    mini.setPadding(dp(12), dp(8), dp(9), dp(8));
+    TextView icon = txt("♫", 25, accent);
+    icon.setGravity(Gravity.CENTER);
+    icon.setBackground(round(bg, 12));
+    add(mini, icon, 46, 46);
+    space(mini, 10);
+    LinearLayout words = column();
+    miniTitle = txt("Nothing playing", 15, fg);
+    miniTitle.setMaxLines(1);
+    miniTitle.setEllipsize(TextUtils.TruncateAt.END);
+    miniSub = txt("Choose a track", 12, muted);
+    miniSub.setMaxLines(1);
+    miniSub.setEllipsize(TextUtils.TruncateAt.END);
+    add(words, miniTitle, -1, -2);
+    add(words, miniSub, -1, -2);
+    weight(mini, words);
+    words.setOnClickListener(v -> showNow());
+    icon.setOnClickListener(v -> showNow());
+    space(mini, 5);
+    miniPlay = button("▶", this::toggle);
+    miniPlay.setTextSize(20);
+    add(mini, miniPlay, 46, 48);
+    add(
+        mini,
+        button(
+            "≫",
+            () -> {
+              if (playback != null) {
+                startPlaybackService();
+                playback.next(true);
+              }
+            }),
+        42,
+        48);
+    add(root, mini, -1, -2);
+  }
+
+  void libraryMenu() {
+    String[] opts = {
+      "Scan library",
+      "Grant audio permission",
+      "Import audio files",
+      "Create playlist",
+      "Settings",
+      "About this alpha"
+    };
+    dialogBuilder()
+        .setTitle("Library")
+        .setItems(
+            opts,
+            (d, p) -> {
+              switch (p) {
+                case 0:
+                  scan();
+                  break;
+                case 1:
+                  requestAudio();
+                  break;
+                case 2:
+                  pickAudio();
+                  break;
+                case 3:
+                  createPlaylist(null);
+                  break;
+                case 4:
+                  showSettings();
+                  break;
+                case 5:
+                  about();
+                  break;
+              }
+            })
+        .show();
+  }
+
+  void sortMenu() {
+    String[] all = {
+      "Title",
+      "Artist",
+      "Album / track",
+      "Folder / file",
+      "Year",
+      "Duration",
+      "Recently played",
+      "Most played",
+      "Rating"
+    };
+    int i = Arrays.asList(all).indexOf(sort);
+    dialogBuilder()
+        .setTitle("Sort tracks")
+        .setSingleChoiceItems(
+            all,
+            i,
+            (d, p) -> {
+              sort = all[p];
+              store.prefs.edit().putString("sort", sort).apply();
+              refreshRows();
+              d.dismiss();
+            })
+        .setNegativeButton("Cancel", null)
+        .show();
+  }
+
+  String displayGroup(String key) {
+    return category.equals("Albums") && key.contains("\u001f")
+        ? key.substring(key.indexOf('\u001f') + 1)
+        : key;
+  }
+
+  String groupKey(Track t) {
+    switch (category) {
+      case "Albums":
+        return t.albumKey();
+      case "Artists":
+        return t.artist;
+      case "Album artists":
+        return t.albumArtist;
+      case "Folders":
+        return t.folder;
+      case "Genres":
+        return t.genre;
+      default:
+        return "";
+    }
+  }
+
+  ArrayList<Track> visibleTracks() {
+    ArrayList<Track> source = new ArrayList<>();
+    if (category.equals("Playlists") && group != null) {
+      if (group.equals("♥ Favorites")) {
+        for (Track t : library) if (store.fav(t)) source.add(t);
+      } else if (group.equals("Recently played")) {
+        for (Track t : library) if (store.prefs.getLong("recent:" + t.uri, 0) > 0) source.add(t);
+      } else source.addAll(store.playlists().getOrDefault(group, new ArrayList<>()));
+    } else for (Track t : library) if (group == null || groupKey(t).equals(group)) source.add(t);
+    String q = search.trim().toLowerCase(Locale.ROOT);
+    if (!q.isEmpty()) source.removeIf(t -> !t.search().contains(q));
+    if (category.equals("Playlists")
+        && group != null
+        && !group.equals("♥ Favorites")
+        && !group.equals("Recently played")) return source;
+    Comparator<String> s = String.CASE_INSENSITIVE_ORDER;
+    Comparator<Track> c;
+    switch (sort) {
+      case "Artist":
+        c =
+            Comparator.comparing((Track t) -> t.artist, s)
+                .thenComparing(t -> t.album, s)
+                .thenComparingInt(t -> t.disc)
+                .thenComparingInt(t -> t.number);
+        break;
+      case "Album / track":
+        c =
+            Comparator.comparing((Track t) -> t.album, s)
+                .thenComparing(t -> t.albumArtist, s)
+                .thenComparingInt(t -> t.disc)
+                .thenComparingInt(t -> t.number);
+        break;
+      case "Folder / file":
+        c = Comparator.comparing((Track t) -> t.folder, s).thenComparing(t -> t.name, s);
+        break;
+      case "Year":
+        c = Comparator.comparingInt(t -> t.year);
+        break;
+      case "Duration":
+        c = Comparator.comparingLong(t -> t.duration);
+        break;
+      case "Most played":
+        c = Comparator.comparingInt((Track t) -> store.count(t)).reversed();
+        break;
+      case "Recently played":
+        c =
+            Comparator.comparingLong((Track t) -> store.prefs.getLong("recent:" + t.uri, 0))
+                .reversed();
+        break;
+      case "Rating":
+        c = Comparator.comparingInt((Track t) -> store.rating(t)).reversed();
+        break;
+      default:
+        c = Comparator.comparing((Track t) -> t.title, s);
+    }
+    if (group != null && category.equals("Albums"))
+      c = Comparator.comparingInt((Track t) -> t.disc).thenComparingInt(t -> t.number);
+    if ("Recently played".equals(group))
+      c =
+          Comparator.comparingLong((Track t) -> store.prefs.getLong("recent:" + t.uri, 0))
+              .reversed();
+    source.sort(c.thenComparing(t -> t.title, s));
+    return source;
+  }
+
+  static class Item {
+    Track track;
+    ArrayList<Track> artGroup;
+    String key, title, sub, end, icon;
+    int queueIndex = -1;
+
+    Item(Track t, String title, String sub, String end, String icon) {
+      track = t;
+      this.title = title;
+      this.sub = sub;
+      this.end = end;
+      this.icon = icon;
+    }
+
+    Item(String key, String title, String sub, String end, String icon) {
+      this((Track) null, title, sub, end, icon);
+      this.key = key;
+    }
+  }
+
+  void refreshRows() {
+    if (adapter == null) return;
+    ArrayList<Item> items = new ArrayList<>();
+    if (screen.equals("queue")) {
+      if (playback != null) {
+        int currentPosition = playback.order.indexOf(playback.index);
+        for (int position = 0; position < playback.order.size(); position++) {
+          int i = playback.order.get(position);
+          Track t = playback.queue.get(i);
+          String state = i == playback.index ? "Now • " : position < currentPosition ? "Earlier • " : "";
+          Item item =
+              new Item(
+                  t,
+                  t.title,
+                  state + t.artist + " • " + t.album,
+                  Track.time(t.duration),
+                  i == playback.index ? "▶" : String.valueOf(position + 1));
+          item.queueIndex = i;
+          items.add(item);
+        }
+        queueShuffle.setText(playback.shuffle ? "Shuffle •" : "Shuffle");
+        queueShuffle.setTextColor(playback.shuffle ? accent : muted);
+      }
+      if (status != null)
+        status.setText(items.size() + " tracks in play order"
+            + (playback != null && playback.repeat == 2 ? " • Repeat one" :
+               playback != null && playback.repeat == 1 ? " • Repeat all" : ""));
+    } else if (category.equals("Playlists") && group == null) {
+      String q = search.toLowerCase(Locale.ROOT);
+      if ("♥ favorites".contains(q))
+        items.add(new Item("♥ Favorites", "Favorites", "Loved tracks", "", "♥"));
+      if ("recently played".contains(q))
+        items.add(new Item("Recently played", "Recently played", "Listening history", "", "◷"));
+      for (Map.Entry<String, ArrayList<Track>> e : store.playlists().entrySet())
+        if (e.getKey().toLowerCase(Locale.ROOT).contains(q))
+          items.add(new Item(e.getKey(), e.getKey(), e.getValue().size() + " tracks", "", "≡"));
+      items.add(new Item("+", "New playlist", "Create your own collection", "", "+"));
+      status.setText("Your playlists");
+    } else if (!category.equals("Tracks") && group == null) {
+      TreeMap<String, ArrayList<Track>> m = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+      for (Track t : visibleTracks()) m.computeIfAbsent(groupKey(t), k -> new ArrayList<>()).add(t);
+      for (Map.Entry<String, ArrayList<Track>> e : m.entrySet()) {
+        Track t = e.getValue().get(0);
+        String sub =
+            category.equals("Albums")
+                ? t.albumArtist + " • " + e.getValue().size() + " tracks"
+                : e.getValue().size() + " tracks";
+        Item item = new Item(e.getKey(), displayGroup(e.getKey()), sub, "›",
+            category.equals("Folders") ? "▱" : category.equals("Albums") ? "◉" : "♫");
+        if (showsLibraryCovers()) {
+          item.artGroup = new ArrayList<>();
+          Set<String> albums = new HashSet<>();
+          // For artist rows, try a representative from several releases before giving up.
+          for (Track candidate : e.getValue()) {
+            if (item.artGroup.size() == 4) break;
+            if (category.equals("Albums") || albums.add(coverKey(candidate)))
+              item.artGroup.add(candidate);
+          }
+          if (!category.equals("Albums") && item.artGroup.size() < 4) {
+            for (Track candidate : e.getValue()) {
+              if (item.artGroup.size() == 4) break;
+              if (!item.artGroup.contains(candidate)) item.artGroup.add(candidate);
+            }
+          }
+        }
+        items.add(item);
+      }
+      status.setText(m.size() + " " + category.toLowerCase(Locale.ROOT));
+    } else {
+      String format = store.prefs.getString("format", "%title%");
+      for (Track t : visibleTracks()) {
+        String title = FooyinLogic.format(format, t);
+        if (title.isEmpty()) title = t.title;
+        items.add(
+            new Item(
+                t,
+                title,
+                t.artist + " • " + t.album,
+                Track.time(t.duration),
+                store.fav(t) ? "♥" : "♫"));
+      }
+      status.setText(scanning ? "Scanning music…" : items.size() + " tracks");
+    }
+    if (items.isEmpty()) {
+      items.add(
+          new Item(
+              "empty",
+              screen.equals("queue") ? "Queue is empty" : "No music found",
+              screen.equals("queue")
+                  ? "Choose tracks from the library"
+                  : "Grant audio access, import a file, or rescan",
+              "",
+              "—"));
+    }
+    adapter.items = items;
+    adapter.notifyDataSetChanged();
+  }
+
+  private class Rows extends BaseAdapter {
+    ArrayList<Item> items = new ArrayList<>();
+
+    public int getCount() {
+      return items.size();
+    }
+
+    public Object getItem(int i) {
+      return items.get(i);
+    }
+
+    public long getItemId(int i) {
+      return i;
+    }
+
+    public View getView(int i, View v, android.view.ViewGroup parent) {
+      Item item = items.get(i);
+      RowViews h = v == null ? new RowViews() : (RowViews) v.getTag();
+      h.title.setText(item.title);
+      h.sub.setText(item.sub);
+      h.end.setText(item.end);
+      h.glyph.setText(item.icon);
+      bindThumb(h, item);
+      return h.rowView;
+    }
+  }
+
+  private class RowViews {
+    final LinearLayout rowView = row();
+    final TextView glyph = txt("", 18, accent), title = txt("", 16, fg),
+        sub = txt("", 12, muted), end = txt("", 12, muted);
+    final ImageView picture = new ImageView(FooyangActivity.this);
+    Future<?> job;
+    String key;
+    int drawGeneration = -1;
+
+    RowViews() {
+      rowView.setTag(this);
+      rowView.setPadding(dp(3), dp(6), dp(4), dp(6));
+      rowView.setMinimumHeight(dp(62));
+      FrameLayout square = new FrameLayout(FooyangActivity.this);
+      square.setBackground(round(panel, 9));
+      square.setClipToOutline(true);
+      glyph.setGravity(Gravity.CENTER);
+      square.addView(glyph, -1, -1);
+      picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
+      picture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+      square.addView(picture, -1, -1);
+      add(rowView, square, 46, 46);
+      space(rowView, 10);
+      LinearLayout col = column();
+      title.setMaxLines(1);
+      title.setEllipsize(TextUtils.TruncateAt.END);
+      sub.setMaxLines(1);
+      sub.setEllipsize(TextUtils.TruncateAt.END);
+      add(col, title, -1, -2);
+      add(col, sub, -1, -2);
+      weight(rowView, col);
+      space(rowView, 6);
+      add(rowView, end, -2, -2);
+    }
+  }
+
+  boolean showsLibraryCovers() {
+    return screen.equals("library") && (category.equals("Tracks") || category.equals("Albums")
+        || category.equals("Artists") || category.equals("Album artists"));
+  }
+
+  void invalidateThumbs() {
+    thumbGeneration++;
+    thumbWorker.getQueue().clear();
+    thumbnails.evictAll();
+    missingThumbnails.evictAll();
+  }
+
+  void bindThumb(RowViews h, Item item) {
+    String key = null;
+    ArrayList<Track> candidates = new ArrayList<>();
+    if (showsLibraryCovers()) {
+      if (item.artGroup != null && !item.artGroup.isEmpty()) {
+        candidates.addAll(item.artGroup);
+        key = category + ":" + item.key + ":" + candidates.get(0).uri;
+      } else if (item.track != null) {
+        Track t = item.track;
+        key = "track:" + t.uri;
+        candidates.add(t);
+        List<Track> album = artByAlbum.get(t.albumKey());
+        if (album != null) for (Track other : album)
+          if (!other.uri.equals(t.uri)) candidates.add(other);
+      }
+    }
+    if (Objects.equals(h.key, key) && h.drawGeneration == thumbGeneration &&
+        (h.picture.getDrawable() != null || h.job != null && !h.job.isDone())) return;
+    if (h.job != null) {
+      h.job.cancel(false);
+      if (h.job instanceof Runnable) thumbWorker.remove((Runnable) h.job);
+      h.job = null;
+    }
+    h.key = key;
+    h.drawGeneration = thumbGeneration;
+    h.picture.setImageDrawable(null);
+    h.picture.setVisibility(View.INVISIBLE);
+    h.glyph.setVisibility(View.VISIBLE);
+    if (key == null) return;
+    Bitmap cached = thumbnails.get(key);
+    if (cached != null) {
+      renderThumb(h, cached);
+      return;
+    }
+    if (missingThumbnails.get(key) != null || closing) return;
+    String requested = key;
+    int generation = thumbGeneration;
+    int size = Math.min(184, dp(46));
+    h.job = thumbWorker.submit(() -> {
+      Bitmap bitmap = null;
+      for (Track candidate : candidates) {
+        bitmap = singleCover(candidate, size);
+        if (bitmap != null) break;
+      }
+      Bitmap result = bitmap;
+      runOnUiThread(() -> {
+        if (closing || generation != thumbGeneration) return;
+        if (result == null) missingThumbnails.put(requested, Boolean.TRUE);
+        else thumbnails.put(requested, result);
+        if (result != null && requested.equals(h.key) && h.drawGeneration == generation)
+          renderThumb(h, result);
+      });
+    });
+  }
+
+  private void renderThumb(RowViews h, Bitmap bitmap) {
+    h.picture.setImageBitmap(bitmap);
+    h.picture.setVisibility(View.VISIBLE);
+    h.glyph.setVisibility(View.INVISIBLE);
+  }
+
+  void selectRow(Item item) {
+    if (item.track != null) {
+      if (playback == null) {
+        toast("Playback service is starting. Try again.");
+        return;
+      }
+      startPlaybackService();
+      if (item.queueIndex >= 0) {
+        playback.select(item.queueIndex);
+      } else {
+        ArrayList<Track> tracks = visibleTracks();
+        int i = -1;
+        for (int n = 0; n < tracks.size(); n++)
+          if (tracks.get(n).uri.equals(item.track.uri)) {
+            i = n;
+            break;
+          }
+        if (i >= 0) playback.replaceQueue(tracks, i);
+      }
+      updatePlayer();
+    } else if ("+".equals(item.key)) createPlaylist(null);
+    else if ("empty".equals(item.key)) {
+      if (!screen.equals("queue")) libraryMenu();
+    } else {
+      group = item.key;
+      search = "";
+      showLibrary();
+    }
+  }
+
+  void longRow(Item item) {
+    if (item.track != null) trackMenu(item.track, item.queueIndex);
+    else if (category.equals("Playlists")
+        && group == null
+        && store.playlists().containsKey(item.key)) {
+      dialogBuilder()
+          .setTitle(item.key)
+          .setItems(
+              new String[] {"Rename", "Delete playlist"},
+              (d, p) -> {
+                if (p == 0) renamePlaylist(item.key);
+                else
+                  dialogBuilder()
+                      .setMessage("Delete this playlist? Audio files will not be deleted.")
+                      .setPositiveButton(
+                          "Delete",
+                          (x, y) -> {
+                            TreeMap<String, ArrayList<Track>> map = store.playlists();
+                            map.remove(item.key);
+                            store.savePlaylists(map);
+                            refreshRows();
+                          })
+                      .setNegativeButton("Cancel", null)
+                      .show();
+              })
+          .show();
+    }
+  }
+
+  void playVisible(boolean shuffle) {
+    ArrayList<Track> tracks = visibleTracks();
+    if (tracks.isEmpty() || playback == null) return;
+    startPlaybackService();
+    if (playback.shuffle != shuffle) playback.toggleShuffle();
+    playback.replaceQueue(tracks, shuffle ? new Random().nextInt(tracks.size()) : 0);
+    updatePlayer();
+  }
+
+  void startPlaybackService() {
+    try {
+      startService(new Intent(this, PlaybackService.class));
+    } catch (Exception e) {
+      toast("Playback service could not start");
+    }
+  }
+
+  void toggle() {
+    if (playback == null || playback.current() == null) {
+      showLibrary();
+      return;
+    }
+    if (!playback.isPlaying() && !playback.loading) startPlaybackService();
+    playback.toggle();
+    updatePlayer();
+  }
+
+  void trackMenu(Track track, int qIndex) {
+    ArrayList<String> options =
+        new ArrayList<>(
+            Arrays.asList(
+                "Play next",
+                "Add to queue",
+                store.fav(track) ? "Remove from favorites" : "Add to favorites",
+                "Add to playlist",
+                "Rate track",
+                "Track details"));
+    if (qIndex >= 0) options.add("Remove from queue");
+    else if (category.equals("Playlists") && group != null && store.playlists().containsKey(group))
+      options.add("Remove from playlist");
+    dialogBuilder()
+        .setTitle(track.title)
+        .setItems(
+            options.toArray(new String[0]),
+            (d, p) -> {
+              switch (p) {
+                case 0:
+                  if (playback != null) playback.enqueue(track, true);
+                  break;
+                case 1:
+                  if (playback != null) playback.enqueue(track, false);
+                  break;
+                case 2:
+                  store.toggleFav(track);
+                  refreshRows();
+                  break;
+                case 3:
+                  addToPlaylist(track);
+                  break;
+                case 4:
+                  rate(track);
+                  break;
+                case 5:
+                  details(track);
+                  break;
+                case 6:
+                  if (qIndex >= 0 && playback != null) playback.remove(qIndex);
+                  else {
+                    TreeMap<String, ArrayList<Track>> map = store.playlists();
+                    ArrayList<Track> l = map.get(group);
+                    if (l != null) {
+                      for (int i = 0; i < l.size(); i++)
+                        if (l.get(i).uri.equals(track.uri)) {
+                          l.remove(i);
+                          break;
+                        }
+                      store.savePlaylists(map);
+                    }
+                  }
+                  break;
+              }
+              refreshRows();
+              updatePlayer();
+            })
+        .show();
+  }
+
+  void createPlaylist(Track first) {
+    EditText e = new EditText(this);
+    e.setTextColor(fg);
+    e.setHintTextColor(muted);
+    e.setSingleLine();
+    e.setHint("Name");
+    dialogBuilder()
+        .setTitle("New playlist")
+        .setView(e)
+        .setPositiveButton(
+            "Create",
+            (d, p) -> {
+              String name = e.getText().toString().trim();
+              if (name.isEmpty()) return;
+              TreeMap<String, ArrayList<Track>> m = store.playlists();
+              if (m.containsKey(name)
+                  || name.equals("♥ Favorites")
+                  || name.equals("Recently played")
+                  || name.equals("+")) {
+                toast("Choose a different name");
+                return;
+              }
+              ArrayList<Track> l = new ArrayList<>();
+              if (first != null) l.add(first);
+              m.put(name, l);
+              store.savePlaylists(m);
+              refreshRows();
+              toast("Playlist created");
+            })
+        .setNegativeButton("Cancel", null)
+        .show();
+  }
+
+  void renamePlaylist(String old) {
+    EditText e = new EditText(this);
+    e.setTextColor(fg);
+    e.setText(old);
+    dialogBuilder()
+        .setTitle("Rename playlist")
+        .setView(e)
+        .setPositiveButton(
+            "Rename",
+            (d, p) -> {
+              String n = e.getText().toString().trim();
+              TreeMap<String, ArrayList<Track>> m = store.playlists();
+              if (n.isEmpty() || m.containsKey(n)) return;
+              m.put(n, m.remove(old));
+              store.savePlaylists(m);
+              refreshRows();
+            })
+        .setNegativeButton("Cancel", null)
+        .show();
+  }
+
+  void addToPlaylist(Track t) {
+    TreeMap<String, ArrayList<Track>> m = store.playlists();
+    ArrayList<String> names = new ArrayList<>(m.keySet());
+    names.add("+ New playlist");
+    dialogBuilder()
+        .setTitle("Add to playlist")
+        .setItems(
+            names.toArray(new String[0]),
+            (d, p) -> {
+              if (p == names.size() - 1) createPlaylist(t);
+              else {
+                m.get(names.get(p)).add(t);
+                store.savePlaylists(m);
+                toast("Added to " + names.get(p));
+              }
+            })
+        .show();
+  }
+
+  void rate(Track t) {
+    String[] labels = {"Unrated", "★", "★★", "★★★", "★★★★", "★★★★★"};
+    dialogBuilder()
+        .setTitle("Rating (local)")
+        .setSingleChoiceItems(
+            labels,
+            store.rating(t),
+            (d, p) -> {
+              store.rate(t, p);
+              refreshRows();
+              d.dismiss();
+            })
+        .setNegativeButton("Cancel", null)
+        .show();
+  }
+
+  void details(Track t) {
+    String data =
+        "Title: "
+            + t.title
+            + "\nArtist: "
+            + t.artist
+            + "\nAlbum: "
+            + t.album
+            + "\nAlbum artist: "
+            + t.albumArtist
+            + "\nGenre: "
+            + t.genre
+            + "\nYear: "
+            + (t.year == 0 ? "—" : t.year)
+            + "\nDisc / track: "
+            + t.disc
+            + " / "
+            + t.number
+            + "\nDuration: "
+            + Track.time(t.duration)
+            + "\nFormat: "
+            + t.mime
+            + "\nFile: "
+            + t.name
+            + "\nFolder: "
+            + t.folder
+            + "\nPlay count: "
+            + store.count(t);
+    dialogBuilder()
+        .setTitle("Track details")
+        .setMessage(data)
+        .setPositiveButton("Close", null)
+        .show();
+  }
+
+  void showQueue() {
+    base("queue");
+    header("Queue", true);
+    LinearLayout actions = row();
+    status = txt("Queue", 12, muted);
+    weight(actions, status);
+    queueShuffle = button("Shuffle", () -> {
+      if (playback != null) playback.toggleShuffle();
+    });
+    add(actions, queueShuffle, -2, 44);
+    add(
+        actions,
+        button(
+            "Clear",
+            () ->
+                dialogBuilder()
+                    .setMessage("Clear the playback queue?")
+                    .setPositiveButton(
+                        "Clear",
+                        (d, p) -> {
+                          if (playback != null) playback.clearQueue();
+                          refreshRows();
+                        })
+                    .setNegativeButton("Cancel", null)
+                    .show()),
+        80,
+        44);
+    add(root, actions, -1, -2);
+    list = new ListView(this);
+    list.setDivider(null);
+    adapter = new Rows();
+    list.setAdapter(adapter);
+    weight(root, list);
+    list.setOnItemClickListener((p, v, i, id) -> selectRow(adapter.items.get(i)));
+    list.setOnItemLongClickListener(
+        (p, v, i, id) -> {
+          longRow(adapter.items.get(i));
+          return true;
+        });
+    buildMini();
+    refreshRows();
+    if (playback != null) {
+      int row = playback.order.indexOf(playback.index);
+      if (row >= 0) list.setSelection(row);
+    }
+    updatePlayer();
+  }
+
+  void showNow() {
+    base("now");
+    header("Now playing", true);
+    ScrollView scroll = new ScrollView(this);
+    LinearLayout body = column();
+    body.setGravity(Gravity.CENTER_HORIZONTAL);
+    scroll.setFillViewport(true);
+    scroll.addView(body);
+    weight(root, scroll);
+    int size = 160;
+    art = new ImageView(this);
+    art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    art.setBackground(round(panel, 20));
+    art.setClipToOutline(true);
+    art.setImageResource(emblemDrawable(emblemIndex()));
+    add(body, art, size, size);
+    art.setContentDescription("Album artwork options");
+    art.setOnClickListener(v -> coverMenu());
+    space(body, 6);
+    nowTitle = txt("Nothing playing", 22, fg);
+    nowTitle.setTypeface(null, Typeface.BOLD);
+    nowTitle.setGravity(Gravity.CENTER);
+    nowTitle.setMaxLines(2);
+    nowTitle.setEllipsize(TextUtils.TruncateAt.END);
+    add(body, nowTitle, -1, -2);
+    nowArtist = txt("Choose a track", 13, muted);
+    nowArtist.setGravity(Gravity.CENTER);
+    nowArtist.setMaxLines(2);
+    nowArtist.setEllipsize(TextUtils.TruncateAt.END);
+    add(body, nowArtist, -1, -2);
+    space(body, 2);
+    seek = new SeekBar(this);
+    seek.setProgressTintList(ColorStateList.valueOf(accent));
+    seek.setThumbTintList(ColorStateList.valueOf(accent));
+    add(body, seek, -1, 42);
+    seek.setOnSeekBarChangeListener(
+        new SeekBar.OnSeekBarChangeListener() {
+          public void onProgressChanged(SeekBar bar, int value, boolean user) {
+            if (user && nowTime != null) nowTime.setText(Track.time(value));
+          }
+
+          public void onStartTrackingTouch(SeekBar b) {
+            dragging = true;
+          }
+
+          public void onStopTrackingTouch(SeekBar b) {
+            dragging = false;
+            if (playback != null) playback.seek(b.getProgress());
+          }
+        });
+    LinearLayout times = row();
+    nowTime = txt("0:00", 12, muted);
+    weight(times, nowTime);
+    nowRemain = txt("0:00", 12, muted);
+    add(times, nowRemain, -2, -2);
+    add(body, times, -1, -2);
+    space(body, 4);
+    LinearLayout controls = row();
+    controls.setGravity(Gravity.CENTER);
+    TextView previous = button("⏮", () -> {
+      if (playback != null) {
+        startPlaybackService();
+        playback.previous();
+      }
+    });
+    previous.setContentDescription("Previous track");
+    previous.setTextSize(30);
+    add(controls, previous, 68, 54);
+    space(controls, 10);
+    nowPlay = button("▶", this::toggle);
+    nowPlay.setContentDescription("Play or pause");
+    nowPlay.setTextSize(30);
+    nowPlay.setBackground(round(accent, 36));
+    nowPlay.setTextColor(bg);
+    add(controls, nowPlay, 64, 62);
+    space(controls, 10);
+    TextView next = button("⏭", () -> {
+      if (playback != null) {
+        startPlaybackService();
+        playback.next(true);
+      }
+    });
+    next.setContentDescription("Next track");
+    next.setTextSize(30);
+    add(controls, next, 68, 54);
+    add(body, controls, -1, -2);
+    space(body, 5);
+    LinearLayout modes = row();
+    modes.setGravity(Gravity.CENTER);
+    shuffleBtn = button("Shuffle", () -> {
+      if (playback != null) playback.toggleShuffle();
+      updatePlayer();
+    });
+    add(modes, shuffleBtn, -2, 48);
+    space(modes, 10);
+    repeatBtn = button("Repeat", () -> {
+      if (playback != null) playback.cycleRepeat();
+      updatePlayer();
+    });
+    add(modes, repeatBtn, -2, 48);
+    add(body, modes, -1, -2);
+    space(body, 4);
+    LinearLayout actions = row();
+    actions.setGravity(Gravity.CENTER);
+    for (String shortcut : playerShortcuts()) {
+      if (shortcut.equals("Hidden")) continue;
+      if (actions.getChildCount() > 0) space(actions, 5);
+      TextView action = button(shortcut, () -> runShortcut(shortcut));
+      action.setTextSize(13);
+      action.setMaxLines(2);
+      action.setPadding(dp(3), 0, dp(3), 0);
+      actions.addView(action, new LinearLayout.LayoutParams(0, dp(48), 1));
+    }
+    if (actions.getChildCount() > 0) add(body, actions, -1, -2);
+    space(body, 4);
+    LinearLayout tools = row();
+    tools.setGravity(Gravity.CENTER);
+    add(tools, button("Artwork", this::coverMenu), -2, 48);
+    space(tools, 6);
+    add(tools, button("Edit shortcuts", this::shortcutDialog), -2, 48);
+    add(body, tools, -1, -2);
+    space(body, 2);
+    lyricsText = txt("", 12, muted);
+    lyricsText.setGravity(Gravity.CENTER);
+    add(body, lyricsText, -1, -2);
+    ImageView cover = art;
+    View.OnLayoutChangeListener fit = (v, left, top, right, bottom, ol, ot, or, ob) ->
+        scroll.post(() -> {
+          if (cover == art) fitNowCover(scroll, body, cover);
+        });
+    scroll.addOnLayoutChangeListener(fit);
+    body.addOnLayoutChangeListener(fit);
+    nowTitle.addOnLayoutChangeListener(fit);
+    nowArtist.addOnLayoutChangeListener(fit);
+    lyricsText.addOnLayoutChangeListener(fit);
+    updatePlayer();
+  }
+
+  void fitNowCover(ScrollView scroll, LinearLayout body, ImageView cover) {
+    if (scroll.getHeight() <= 0 || body.getWidth() <= 0) return;
+    int controls = body.getPaddingTop() + body.getPaddingBottom() + dp(2);
+    for (int i = 0; i < body.getChildCount(); i++) {
+      View child = body.getChildAt(i);
+      if (child == cover || child.getVisibility() == View.GONE) continue;
+      LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) child.getLayoutParams();
+      controls += child.getMeasuredHeight() + params.topMargin + params.bottomMargin;
+    }
+    int size = FooyinLogic.coverFit(scroll.getHeight(), controls, body.getWidth(), dp(72), dp(242));
+    LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) cover.getLayoutParams();
+    if (params.height == size && params.width == size) return;
+    params.height = size;
+    params.width = size;
+    cover.setLayoutParams(params);
+  }
+
+  static final String[] DEFAULT_SHORTCUTS = {"Queue", "EQ", "Lyrics", "More"};
+  static final String[] SHORTCUT_OPTIONS = {"Queue", "EQ", "Lyrics", "More",
+      "ReplayGain", "Scan gain", "Album art", "Settings", "Hidden"};
+
+  String[] playerShortcuts() {
+    String[] selected = DEFAULT_SHORTCUTS.clone();
+    for (int i = 0; i < selected.length; i++)
+      selected[i] = store.prefs.getString("player_shortcut_" + i, selected[i]);
+    return selected;
+  }
+
+  void runShortcut(String shortcut) {
+    switch (shortcut) {
+      case "Queue": showQueue(); break;
+      case "EQ": eqDialog(); break;
+      case "Lyrics": lyricsDialog(); break;
+      case "More":
+        if (playback != null && playback.current() != null) trackMenu(playback.current(), -1);
+        else toast("Choose a track first");
+        break;
+      case "ReplayGain": gainDialog(); break;
+      case "Scan gain": scanChoices(); break;
+      case "Album art": coverMenu(); break;
+      case "Settings": showSettings(); break;
+    }
+  }
+
+  void shortcutDialog() {
+    LinearLayout column = column();
+    column.setPadding(dp(16), dp(8), dp(16), 0);
+    String[] values = playerShortcuts();
+    Spinner[] slots = new Spinner[4];
+    for (int i = 0; i < slots.length; i++) {
+      LinearLayout slot = row();
+      add(slot, txt("Slot " + (i + 1), 14, fg), 72, -2);
+      Spinner spinner = new Spinner(this);
+      ArrayAdapter<String> choices = new ArrayAdapter<>(this,
+          android.R.layout.simple_spinner_item, SHORTCUT_OPTIONS);
+      choices.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+      spinner.setAdapter(choices);
+      spinner.setSelection(Math.max(0, Arrays.asList(SHORTCUT_OPTIONS).indexOf(values[i])));
+      weight(slot, spinner);
+      add(column, slot, -1, 48);
+      slots[i] = spinner;
+    }
+    dialogBuilder().setTitle("Now Playing shortcuts").setView(column)
+        .setPositiveButton("Save", (d, w) -> {
+          SharedPreferences.Editor prefs = store.prefs.edit();
+          for (int i = 0; i < slots.length; i++)
+            prefs.putString("player_shortcut_" + i, (String) slots[i].getSelectedItem());
+          prefs.apply();
+          if (screen.equals("now")) showNow();
+        })
+        .setNeutralButton("Reset", (d, w) -> {
+          SharedPreferences.Editor prefs = store.prefs.edit();
+          for (int i = 0; i < slots.length; i++) prefs.remove("player_shortcut_" + i);
+          prefs.apply();
+          if (screen.equals("now")) showNow();
+        })
+        .setNegativeButton("Cancel", null).show();
+  }
+
+  void updatePlayer() {
+    if (playback == null) return;
+    Track t = playback.current();
+    boolean active = playback.isPlaying() || playback.loading;
+    String title = t == null ? "Nothing playing" : t.title;
+    String sub =
+        !playback.error.isEmpty()
+            ? playback.error
+            : t == null ? "Choose a track" : t.artist + " • " + t.album;
+    if (miniTitle != null) {
+      miniTitle.setText(title);
+      miniSub.setText(sub);
+      miniPlay.setText(active ? "Ⅱ" : "▶");
+    }
+    if (nowTitle != null) {
+      nowTitle.setText(title);
+      nowArtist.setText(sub);
+      nowPlay.setText(active ? "Ⅱ" : "▶");
+      shuffleBtn.setText(playback.shuffle ? "Shuffle •" : "Shuffle");
+      repeatBtn.setText(playback.repeat == 1 ? "All ↻" : playback.repeat == 2 ? "One ↻" : "Repeat");
+      shuffleBtn.setTextColor(playback.shuffle ? accent : muted);
+      repeatBtn.setTextColor(playback.repeat != 0 ? accent : muted);
+      if (!dragging) {
+        seek.setMax(Math.max(1, playback.duration()));
+        seek.setProgress(playback.position());
+        nowTime.setText(Track.time(playback.position()));
+        nowRemain.setText("−" + Track.time(Math.max(0, playback.duration() - playback.position())));
+      }
+      String r = store.prefs.getString("rg_mode", "Off");
+      lyricsText.setText(
+          t == null
+              ? ""
+              : r.equals("Off")
+                  ? t.mime
+                  : "ReplayGain "
+                      + r
+                      + " • "
+                      + String.format(
+                          Locale.ROOT,
+                          "%+.1f dB",
+                          20 * Math.log10(Math.max(.00001, Math.min(1, playback.gainScale))))
+                      + (playback.currentTags.trackGain == null && playback.scanner.measured(t)
+                          && (r.equals("Track") || (r.equals("Playback order") && playback.shuffle)
+                              || playback.currentTags.albumGain == null)
+                          ? " • scanned track gain"
+                          : playback.effectiveTags().tagged() ? "" : " • no gain tag")
+                      + (playback.gainScale > 1 ? " (boost limited)" : ""));
+      String nextArt = t == null ? "" : t.uri;
+      if (!nextArt.equals(loadedArt)) {
+        loadedArt = nextArt;
+        artRequest++;
+        art.setImageResource(emblemDrawable(emblemIndex()));
+        if (t != null) loadArt(t, artRequest);
+      }
+    }
+  }
+
+  String coverKey(Track t) {
+    // Unknown-album tracks should never share a manual cover.
+    return t.album.equals("Unknown album") ? t.uri : t.albumKey();
+  }
+
+  File coverFile(String key) {
+    String name = UUID.nameUUIDFromBytes(key.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    return new File(getFilesDir(), "cover-" + name + ".jpg");
+  }
+
+  void coverMenu() {
+    Track t = playback == null ? null : playback.current();
+    if (t == null) {
+      toast("Choose a track first");
+      return;
+    }
+    String key = coverKey(t);
+    boolean custom = coverFile(key).isFile();
+    dialogBuilder().setTitle("Album art")
+        .setItems(custom ? new String[]{"Choose local image…", "Restore automatic art"}
+                         : new String[]{"Choose local image…"},
+            (d, which) -> {
+              if (which == 1) {
+                if (coverFile(key).delete()) refreshCover(key);
+                else toast("Could not remove the custom cover");
+                return;
+              }
+              coverPickKey = key;
+              Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  .addCategory(Intent.CATEGORY_OPENABLE)
+                  .setType("image/*")
+                  .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              startActivityForResult(intent, COVER);
+            })
+        .setNegativeButton("Cancel", null)
+        .show();
+  }
+
+  void refreshCover(String key) {
+    invalidateThumbs();
+    if (screen.equals("library")) refreshRows();
+    Track t = playback == null ? null : playback.current();
+    if (art != null && t != null && key.equals(coverKey(t))) {
+      loadedArt = "";
+      updatePlayer();
+    }
+  }
+
+  void importCover(String key, Uri uri) {
+    worker.execute(() -> {
+      boolean saved = false;
+      AtomicFile target = new AtomicFile(coverFile(key));
+      FileOutputStream out = null;
+      try {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+          BitmapFactory.decodeStream(in, null, options);
+        }
+        if (options.outWidth <= 0 || options.outHeight <= 0) throw new IOException("Not an image");
+        sampleCover(options);
+        Bitmap bitmap;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+          bitmap = BitmapFactory.decodeStream(in, null, options);
+        }
+        if (bitmap == null) throw new IOException("Could not decode image");
+        out = target.startWrite();
+        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) throw new IOException("Could not save image");
+        target.finishWrite(out);
+        saved = true;
+      } catch (Exception e) {
+        if (out != null) target.failWrite(out);
+      }
+      boolean result = saved;
+      runOnUiThread(() -> {
+        if (closing) return;
+        if (result) {
+          refreshCover(key);
+          toast("Album art saved");
+        } else toast("Could not open that image");
+      });
+    });
+  }
+
+  static void sampleCover(BitmapFactory.Options options) {
+    int s = 1;
+    while (Math.max(options.outHeight, options.outWidth) / s > 1100) s *= 2;
+    options.inSampleSize = s;
+    options.inJustDecodeBounds = false;
+  }
+
+  static void sampleFor(BitmapFactory.Options options, int target) {
+    int s = 1;
+    // Keep one axis large enough for a center crop, but cap extreme aspect ratios.
+    while ((Math.min(options.outHeight, options.outWidth) / 2 / s >= target
+            || Math.max(options.outHeight, options.outWidth) / s > target * 3)) s *= 2;
+    options.inSampleSize = s;
+    options.inJustDecodeBounds = false;
+  }
+
+  Bitmap embeddedArt(Track t, int target) {
+    try (MediaMetadataRetriever reader = new MediaMetadataRetriever()) {
+      reader.setDataSource(this, t.contentUri());
+      byte[] data = reader.getEmbeddedPicture();
+      if (data != null) {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        sampleFor(options, target);
+        return BitmapFactory.decodeByteArray(data, 0, data.length, options);
+      }
+    } catch (Exception ignored) {}
+    return null;
+  }
+
+  Bitmap singleCover(Track t, int target) {
+    try {
+      File override = coverFile(coverKey(t));
+      if (override.isFile()) {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(override.getAbsolutePath(), options);
+        sampleFor(options, target);
+        Bitmap decoded = BitmapFactory.decodeFile(override.getAbsolutePath(), options);
+        if (decoded != null) return decoded;
+      }
+      Bitmap embedded = embeddedArt(t, target);
+      if (embedded != null) return embedded;
+      if ("media".equals(t.contentUri().getAuthority()))
+        return getContentResolver().loadThumbnail(t.contentUri(), new android.util.Size(target, target), null);
+    } catch (Exception ignored) {}
+    return null;
+  }
+
+  void loadArt(Track t, int request) {
+    ArrayList<Track> candidates = new ArrayList<>();
+    candidates.add(t);
+    List<Track> album = artByAlbum.get(t.albumKey());
+    if (album != null) for (Track other : album)
+      if (!other.uri.equals(t.uri)) candidates.add(other);
+    ImageView view = art;
+    worker.execute(() -> {
+      Bitmap bitmap = null;
+      for (Track candidate : candidates) {
+        bitmap = singleCover(candidate, 720);
+        if (bitmap != null) break;
+      }
+      Bitmap result = bitmap;
+      runOnUiThread(() -> {
+        if (!closing && art == view && request == artRequest && result != null)
+          view.setImageBitmap(result);
+      });
+    });
+  }
+
+  void pickAudio() {
+    Intent i =
+        new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .setType("audio/*")
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            .addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+    startActivityForResult(i, IMPORT);
+  }
+
+  @Override
+  protected void onActivityResult(int req, int result, Intent data) {
+    super.onActivityResult(req, result, data);
+    if (req == ALLOW_UPDATE_INSTALL) {
+      if (pendingUpdate != null && getPackageManager().canRequestPackageInstalls())
+        offerInstall(pendingUpdate);
+      return;
+    }
+    if (req == COVER) {
+      String key = coverPickKey;
+      coverPickKey = null;
+      if (result == RESULT_OK && data != null && data.getData() != null && key != null)
+        importCover(key, data.getData());
+      return;
+    }
+    if (result != RESULT_OK || data == null) return;
+    if (req == IMPORT) {
+      ArrayList<Uri> uris = new ArrayList<>();
+      if (data.getClipData() != null)
+        for (int n = 0; n < data.getClipData().getItemCount(); n++)
+          uris.add(data.getClipData().getItemAt(n).getUri());
+      else if (data.getData() != null) uris.add(data.getData());
+      for (Uri u : uris)
+        try {
+          getContentResolver()
+              .takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) {
+        }
+      worker.execute(
+          () -> {
+            ArrayList<Track> imports = store.readTracks("imports");
+            Set<String> known = new HashSet<>();
+            for (Track t : imports) known.add(t.uri);
+            for (Uri u : uris) if (known.add(u.toString())) imports.add(store.importTrack(u));
+            store.writeTracks("imports", imports);
+            runOnUiThread(this::scan);
+          });
+    } else if (req == LYRICS && data.getData() != null && !lyricsFor.isEmpty()) {
+      try (InputStream in = getContentResolver().openInputStream(data.getData())) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] b = new byte[4096];
+        int n;
+        while ((n = in.read(b)) > 0 && out.size() < 262144) out.write(b, 0, n);
+        store
+            .prefs
+            .edit()
+            .putString(
+                "lyrics:" + lyricsFor,
+                new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8))
+            .apply();
+        lyricsDialog();
+      } catch (Exception e) {
+        toast("Cannot read lyrics file");
+      }
+    }
+  }
+
+  void lyricsDialog() {
+    Track t = playback == null ? null : playback.current();
+    if (t == null) {
+      toast("Choose a track first");
+      return;
+    }
+    String lyric = store.prefs.getString("lyrics:" + t.uri, "");
+    List<Lyrics.Line> lines = Lyrics.parse(lyric);
+    LinearLayout layout = column();
+    layout.setPadding(dp(20), dp(12), dp(20), dp(12));
+    ScrollView scroll = new ScrollView(this);
+    scroll.addView(layout);
+    ArrayList<TextView> rows = new ArrayList<>();
+    if (lines.isEmpty()) {
+      TextView text =
+          txt(
+              lyric.isEmpty() ? "No lyrics attached. Import a local .lrc or .txt file." : lyric,
+              16,
+              fg);
+      add(layout, text, -1, -2);
+    } else
+      for (Lyrics.Line l : lines) {
+        TextView line = txt(l.words, 18, muted);
+        line.setPadding(0, dp(8), 0, dp(8));
+        rows.add(line);
+        add(layout, line, -1, -2);
+      }
+    AlertDialog dialog =
+        dialogBuilder()
+            .setTitle(lines.isEmpty() ? "Local lyrics" : "Synchronized lyrics")
+            .setView(scroll)
+            .setNeutralButton(
+                "Import",
+                (d, p) -> {
+                  lyricsFor = t.uri;
+                  startActivityForResult(
+                      new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                          .setType("*/*")
+                          .addCategory(Intent.CATEGORY_OPENABLE),
+                      LYRICS);
+                })
+            .setPositiveButton("Close", null)
+            .create();
+    dialog.show();
+    if (!lines.isEmpty()) {
+      Runnable follow =
+          new Runnable() {
+            int prev = -2;
+
+            public void run() {
+              if (!dialog.isShowing()) return;
+              Track now = playback == null ? null : playback.current();
+              if (now == null || !now.uri.equals(t.uri)) return;
+              int at = Lyrics.current(lines, playback.position());
+              if (at != prev) {
+                if (prev >= 0) {
+                  rows.get(prev).setTextColor(muted);
+                  rows.get(prev).setTypeface(null, Typeface.NORMAL);
+                }
+                if (at >= 0) {
+                  TextView active = rows.get(at);
+                  active.setTextColor(accent);
+                  active.setTypeface(null, Typeface.BOLD);
+                  scroll.smoothScrollTo(0, Math.max(0, active.getTop() - scroll.getHeight() / 3));
+                }
+                prev = at;
+              }
+              handler.postDelayed(this, 250);
+            }
+          };
+      handler.post(follow);
+      dialog.setOnDismissListener(d -> handler.removeCallbacks(follow));
+    }
+  }
+
+  void speedDialog() {
+    LinearLayout c = column();
+    c.setPadding(dp(17), dp(8), dp(17), dp(8));
+    speedSlider(c, "Speed", "speed");
+    speedSlider(c, "Pitch", "pitch");
+    add(
+        c,
+        txt(
+            "Device playback parameters; preloading is disabled when either value differs from"
+                + " 1.00×.",
+            12,
+            muted),
+        -1,
+        -2);
+    dialogBuilder()
+        .setTitle("Playback speed and pitch")
+        .setView(c)
+        .setNeutralButton(
+            "Reset",
+            (d, p) -> {
+              store.prefs.edit().putFloat("speed", 1).putFloat("pitch", 1).apply();
+              if (playback != null) {
+                playback.applySpeed();
+                playback.rebuildPreload();
+              }
+              if (screen.equals("settings")) showSettings();
+            })
+        .setPositiveButton(
+            "Done",
+            (d, p) -> {
+              if (screen.equals("settings")) showSettings();
+            })
+        .show();
+  }
+
+  void speedSlider(LinearLayout c, String title, String key) {
+    TextView t =
+        txt(
+            title + "  " + String.format(Locale.ROOT, "%.2f×", store.prefs.getFloat(key, 1f)),
+            15,
+            fg);
+    add(c, t, -1, -2);
+    SeekBar bar = new SeekBar(this);
+    bar.setMax(30);
+    bar.setProgress(Math.round((store.prefs.getFloat(key, 1f) - .5f) * 20));
+    add(c, bar, -1, 44);
+    bar.setOnSeekBarChangeListener(
+        new SeekBar.OnSeekBarChangeListener() {
+          public void onStartTrackingTouch(SeekBar b) {}
+
+          public void onStopTrackingTouch(SeekBar b) {
+            if (playback != null) playback.rebuildPreload();
+          }
+
+          public void onProgressChanged(SeekBar b, int v, boolean user) {
+            if (user) {
+              float n = .5f + v * .05f;
+              store.prefs.edit().putFloat(key, n).apply();
+              t.setText(title + "  " + String.format(Locale.ROOT, "%.2f×", n));
+              if (playback != null) playback.applySpeed();
+            }
+          }
+        });
+  }
+
+  void sleepDialog() {
+    String[] opts = {
+      "Off", "15 minutes", "30 minutes", "45 minutes", "60 minutes", "90 minutes", "120 minutes"
+    };
+    int[] mins = {0, 15, 30, 45, 60, 90, 120};
+    String title = "Sleep timer";
+    if (playback != null && playback.sleepEnds > 0)
+      title +=
+          " • "
+              + Math.max(0, (playback.sleepEnds - SystemClock.elapsedRealtime()) / 60000)
+              + " min left";
+    dialogBuilder()
+        .setTitle(title)
+        .setItems(
+            opts,
+            (d, p) -> {
+              if (playback != null) {
+                playback.setSleep(mins[p]);
+                toast(
+                    p == 0
+                        ? "Sleep timer disabled"
+                        : "Playback will pause in " + mins[p] + " minutes");
+              }
+            })
+        .setNegativeButton("Cancel", null)
+        .show();
+  }
+
+  void showSettings() {
+    base("settings");
+    header("Settings", true);
+    ScrollView s = new ScrollView(this);
+    LinearLayout c = column();
+    s.addView(c);
+    weight(root, s);
+    section(c, "Appearance");
+    setting(c, "App emblem", EMBLEMS[emblemIndex()], this::emblemDialog);
+    setting(
+        c,
+        "Theme",
+        store.prefs.getString("theme", "Graphite"),
+        () ->
+            choose(
+                "Theme",
+                "theme",
+                new String[] {"Graphite", "AMOLED", "Light"},
+                "Graphite",
+                () -> {
+                  applyTheme();
+                  showSettings();
+                }));
+    setting(
+        c,
+        "Track title formatting",
+        store.prefs.getString("format", "%title%"),
+        this::formatDialog);
+    section(c, "Playback");
+    setting(c, "ReplayGain", store.prefs.getString("rg_mode", "Off"), this::gainDialog);
+    setting(c, "Scan ReplayGain", "Measure tracks or the music library", this::scanChoices);
+    setting(c, "Now Playing shortcuts", "Choose and reorder four buttons", this::shortcutDialog);
+    setting(
+        c,
+        "Equalizer",
+        store.prefs.getBoolean("eq_enabled", false) ? "Enabled" : "Disabled",
+        this::eqDialog);
+    setting(
+        c,
+        "Playback speed and pitch",
+        String.format(
+            Locale.ROOT,
+            "%.2f× / %.2f×",
+            store.prefs.getFloat("speed", 1f),
+            store.prefs.getFloat("pitch", 1f)),
+        this::speedDialog);
+    setting(c, "Sleep timer", "Pause automatically", this::sleepDialog);
+    check(
+        c,
+        "Preload next track (gapless where supported)",
+        "preload",
+        true,
+        () -> {
+          if (playback != null) playback.rebuildPreload();
+        });
+    section(c, "Library");
+    check(c, "Include all indexed audio (not just music)", "all_audio", false, this::scan);
+    setting(c, "Rescan music library", "Internal and removable storage", this::scan);
+    setting(c, "Import audio files", "Use Android's file picker", this::pickAudio);
+    setting(c, "Audio permission", "Allow access to your local music", this::requestAudio);
+    section(c, "About");
+    setting(c, "App updates", "Installed: " + installedVersion(), this::appUpdates);
+    setting(c, "About Fooyang", installedVersion() + " • GPL-3.0-or-later", this::about);
+    setting(c, "Playback queue", "Manage upcoming tracks", this::showQueue);
+  }
+
+  void section(LinearLayout c, String s) {
+    space(c, 14);
+    TextView t = txt(s.toUpperCase(Locale.ROOT), 12, accent);
+    t.setTypeface(null, Typeface.BOLD);
+    add(c, t, -1, -2);
+    space(c, 7);
+  }
+
+  void setting(LinearLayout c, String title, String desc, Runnable action) {
+    LinearLayout l = column();
+    l.setBackground(round(panel, 12));
+    l.setPadding(dp(13), dp(11), dp(13), dp(11));
+    add(l, txt(title, 16, fg), -1, -2);
+    add(l, txt(desc, 12, muted), -1, -2);
+    l.setOnClickListener(v -> action.run());
+    add(c, l, -1, -2);
+    space(c, 5);
+  }
+
+  void check(LinearLayout c, String title, String key, boolean def, Runnable action) {
+    Switch s = new Switch(this);
+    s.setText(title);
+    s.setTextColor(fg);
+    s.setTextSize(15);
+    s.setChecked(store.prefs.getBoolean(key, def));
+    s.setPadding(dp(10), dp(6), dp(10), dp(6));
+    s.setMinHeight(dp(54));
+    s.setThumbTintList(ColorStateList.valueOf(accent));
+    s.setOnCheckedChangeListener(
+        (b, on) -> {
+          store.prefs.edit().putBoolean(key, on).apply();
+          action.run();
+        });
+    add(c, s, -1, -2);
+  }
+
+  private static final String[] EMBLEMS = {"Black-and-white wolf", "Original mint wolf", "Classic equalizer"};
+  private static final String[] LAUNCHERS = {"org.fooyin.mobile.MainActivity",
+      "org.fooyin.mobile.MintLauncher", "org.fooyin.mobile.ClassicLauncher"};
+  private static final int[] EMBLEM_DRAWABLES = {
+      org.fooyin.mobile.unofficial.R.drawable.ic_app,
+      org.fooyin.mobile.unofficial.R.drawable.ic_app_mint,
+      org.fooyin.mobile.unofficial.R.drawable.ic_app_classic,
+  };
+
+  private int emblemIndex() {
+    int choice = store.prefs.getInt("emblem_index", 0);
+    return choice >= 0 && choice < EMBLEMS.length ? choice : 0;
+  }
+
+  private int emblemDrawable(int choice) { return EMBLEM_DRAWABLES[choice]; }
+
+  private void emblemDialog() {
+    ArrayAdapter<String> choices = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_single_choice, EMBLEMS) {
+      @Override public View getView(int position, View v, ViewGroup parent) {
+        CheckedTextView item = (CheckedTextView) super.getView(position, v, parent);
+        android.graphics.drawable.Drawable icon = getDrawable(emblemDrawable(position));
+        if (icon != null) icon.setBounds(0, 0, dp(36), dp(36));
+        item.setMinHeight(dp(53));
+        item.setCompoundDrawablePadding(dp(12));
+        item.setCompoundDrawablesRelative(icon, null, null, null);
+        return item;
+      }
+    };
+    dialogBuilder().setTitle("App emblem")
+        .setSingleChoiceItems(choices, emblemIndex(), (d, selected) -> {
+          if (selected != emblemIndex() && switchEmblem(selected)) {
+            store.prefs.edit().putInt("emblem_index", selected).apply();
+            toast("Emblem changed. Your launcher may take a moment to refresh.");
+            if (screen.equals("settings")) showSettings();
+          }
+          d.dismiss();
+        }).setNegativeButton("Cancel", null).show();
+  }
+
+  private boolean switchEmblem(int selected) {
+    PackageManager pm = getPackageManager();
+    int flags = PackageManager.DONT_KILL_APP;
+    try {
+      if (Build.VERSION.SDK_INT >= 33) {
+        ArrayList<PackageManager.ComponentEnabledSetting> settings = new ArrayList<>();
+        for (int i = 0; i < LAUNCHERS.length; i++)
+          settings.add(new PackageManager.ComponentEnabledSetting(
+              new ComponentName(getPackageName(), LAUNCHERS[i]),
+              i == selected ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED, flags));
+        pm.setComponentEnabledSettings(settings);
+      } else {
+        pm.setComponentEnabledSetting(new ComponentName(getPackageName(), LAUNCHERS[selected]),
+            PackageManager.COMPONENT_ENABLED_STATE_ENABLED, flags);
+        for (int i = 0; i < LAUNCHERS.length; i++) if (i != selected)
+          pm.setComponentEnabledSetting(new ComponentName(getPackageName(), LAUNCHERS[i]),
+              PackageManager.COMPONENT_ENABLED_STATE_DISABLED, flags);
+      }
+      return true;
+    } catch (RuntimeException e) {
+      toast("Android couldn't change the launcher emblem");
+      return false;
+    }
+  }
+
+  void choose(String title, String key, String[] opts, String fallback, Runnable after) {
+    dialogBuilder()
+        .setTitle(title)
+        .setSingleChoiceItems(
+            opts,
+            Arrays.asList(opts).indexOf(store.prefs.getString(key, fallback)),
+            (d, p) -> {
+              store.prefs.edit().putString(key, opts[p]).apply();
+              d.dismiss();
+              after.run();
+            })
+        .setNegativeButton("Cancel", null)
+        .show();
+  }
+
+  void formatDialog() {
+    LinearLayout c = column();
+    c.setPadding(dp(19), dp(12), dp(19), dp(8));
+    EditText e = new EditText(this);
+    e.setTextColor(fg);
+    e.setText(store.prefs.getString("format", "%title%"));
+    e.setTextSize(16);
+    e.setSingleLine();
+    add(c, e, -1, -2);
+    TextView preview = txt("", 14, fg);
+    add(c, preview, -1, -2);
+    TextView help =
+        txt(
+            "Fields: %title%, %artist%, %album%, %tracknumber%, %year%, %length%. Functions: $num,"
+                + " $upper, $lower, $trim, $if2, $replace. This is only a small FooScript subset.",
+            12, muted);
+    add(c, help, -1, -2);
+    Track sample =
+        playback != null && playback.current() != null
+            ? playback.current()
+            : library.isEmpty()
+                ? new Track(
+                    "",
+                    "Track title",
+                    "Artist",
+                    "Album",
+                    "Artist",
+                    "Genre",
+                    "Folder",
+                    "file.flac",
+                    "audio/flac",
+                    200000,
+                    1,
+                    3,
+                    2026)
+                : library.get(0);
+    preview.setText("Preview: " + FooyinLogic.format(e.getText().toString(), sample));
+    e.addTextChangedListener(
+        new TextWatcher() {
+          public void beforeTextChanged(CharSequence s, int a, int b, int x) {}
+
+          public void onTextChanged(CharSequence s, int a, int b, int x) {
+            preview.setText("Preview: " + FooyinLogic.format(s.toString(), sample));
+          }
+
+          public void afterTextChanged(Editable x) {}
+        });
+    dialogBuilder()
+        .setTitle("Title formatting")
+        .setView(c)
+        .setPositiveButton(
+            "Save",
+            (d, p) -> {
+              store.prefs.edit().putString("format", e.getText().toString()).apply();
+              if (screen.equals("settings")) showSettings();
+              else refreshRows();
+            })
+        .setNegativeButton("Cancel", null)
+        .show();
+  }
+
+  void gainDialog() {
+    LinearLayout c = column();
+    c.setPadding(dp(18), dp(7), dp(18), dp(7));
+    String[] modes = {"Off", "Track", "Album", "Playback order"};
+    Spinner spin = new Spinner(this);
+    spin.setAdapter(
+        new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, modes));
+    spin.setSelection(
+        Math.max(0, Arrays.asList(modes).indexOf(store.prefs.getString("rg_mode", "Off"))));
+    add(c, txt("Gain source", 14, fg), -1, -2);
+    add(c, spin, -1, 48);
+    check(
+        c,
+        "Apply gain",
+        "rg_apply",
+        true,
+        () -> {
+          if (playback != null) playback.applyGain();
+        });
+    check(
+        c,
+        "Prevent clipping using peak tag",
+        "rg_clip",
+        true,
+        () -> {
+          if (playback != null) playback.applyGain();
+        });
+    gainSlider(c, "Preamp for tagged tracks", "rg_preamp");
+    gainSlider(c, "Preamp for untagged tracks", "rg_untagged");
+    check(c, "Auto-scan tracks missing gain", "rg_auto", false, () -> {
+      if (playback != null) playback.refreshAutoScan();
+    });
+    add(
+        c,
+        txt(
+            "Scan results are stored in this app. Existing track tags take priority. "
+                + "Scanning measures track gain only; playback cannot boost above original volume.",
+            12,
+            muted),
+        -1,
+        -2);
+    ScrollView scroll = new ScrollView(this);
+    scroll.addView(c);
+    dialogBuilder()
+        .setTitle("ReplayGain")
+        .setView(scroll)
+        .setPositiveButton(
+            "Save",
+            (d, p) -> {
+              store
+                  .prefs
+                  .edit()
+                  .putString("rg_mode", modes[spin.getSelectedItemPosition()])
+                  .apply();
+              if (playback != null) playback.applyGain();
+              if (screen.equals("settings")) showSettings();
+            })
+        .setNeutralButton("Scan…", (d, p) -> {
+          store.prefs.edit().putString("rg_mode", modes[spin.getSelectedItemPosition()]).apply();
+          if (playback != null) playback.applyGain();
+          scanChoices();
+        })
+        .setNegativeButton("Close", null)
+        .show();
+  }
+
+  void scanChoices() {
+    if (gainJob != null && !gainJob.isDone()) {
+      toast("A ReplayGain scan is already running");
+      return;
+    }
+    dialogBuilder().setTitle("Scan ReplayGain")
+        .setItems(new String[]{"Current track", "Music library"}, (d, which) -> {
+          if (which == 0) {
+            Track t = playback == null ? null : playback.current();
+            if (t == null) { toast("Choose a track first"); return; }
+            scanGain(Collections.singletonList(t));
+          } else {
+            if (library.isEmpty()) { toast("Scan or import music into the library first"); return; }
+            scanGain(new ArrayList<>(library));
+          }
+        }).setNegativeButton("Cancel", null).show();
+  }
+
+  void scanGain(List<Track> tracks) {
+    if (gainJob != null && !gainJob.isDone()) return;
+    LinearLayout content = column();
+    content.setPadding(dp(20), dp(10), dp(20), 0);
+    TextView label = txt("Starting scan…", 14, fg);
+    add(content, label, -1, -2);
+    ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+    bar.setMax(tracks.size());
+    add(content, bar, -1, 24);
+    AlertDialog dialog = dialogBuilder().setTitle("Measuring track loudness").setView(content)
+        .setNegativeButton("Stop", (d, w) -> { if (gainJob != null) gainJob.cancel(true); }).create();
+    dialog.setOnCancelListener(d -> { if (gainJob != null) gainJob.cancel(true); });
+    dialog.show();
+    GainScanner scanner = new GainScanner(this);
+    gainJob = scanWorker.submit(() -> {
+      android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+      int scanned = 0, existing = 0, failed = 0;
+      try {
+        for (int i = 0; i < tracks.size(); i++) {
+          if (Thread.currentThread().isInterrupted()) return;
+          Track t = tracks.get(i);
+          int count = i;
+          runOnUiThread(() -> {
+            if (!closing && dialog.isShowing()) {
+              bar.setProgress(count);
+              label.setText((count + 1) + " / " + tracks.size() + " • " + t.title);
+            }
+          });
+          int result = scanner.scan(t, scanner.measured(t) ? new FooyinLogic.Gain() : TagReader.read(this, t));
+          if (result == GainScanner.SCANNED) scanned++;
+          else if (result == GainScanner.EXISTING) existing++;
+          else failed++;
+          if (result == GainScanner.SCANNED) runOnUiThread(() -> {
+            if (!closing && playback != null) {
+              Track current = playback.current();
+              boolean next = playback.preloadedIndex >= 0 && playback.preloadedIndex < playback.queue.size()
+                  && playback.queue.get(playback.preloadedIndex).uri.equals(t.uri);
+              if (next || (current != null && current.uri.equals(t.uri))) {
+                playback.applyGain();
+                updatePlayer();
+              }
+            }
+          });
+        }
+        String report = scanned + " scanned, " + existing + " already had gain, "
+            + failed + " could not be measured.";
+        runOnUiThread(() -> {
+          if (closing || !dialog.isShowing()) return;
+          dialog.dismiss();
+          dialogBuilder().setTitle("ReplayGain scan complete")
+              .setMessage(report + "\n\nResults are saved in the player. Use Track gain to apply them, including to the song already playing.")
+              .setPositiveButton("Use Track gain", (d, w) -> {
+                store.prefs.edit().putString("rg_mode", "Track").putBoolean("rg_apply", true).apply();
+                if (playback != null) playback.applyGain();
+                if (screen.equals("settings")) showSettings();
+                else updatePlayer();
+              })
+              .setNegativeButton("Done", null).show();
+        });
+      } catch (CancellationException ignored) {}
+    });
+  }
+
+  void gainSlider(LinearLayout c, String label, String key) {
+    float initial = store.prefs.getFloat(key, 0);
+    TextView t = txt(label + ": " + initial + " dB", 14, fg);
+    add(c, t, -1, -2);
+    SeekBar s = new SeekBar(this);
+    s.setMax(36);
+    s.setProgress((int) (initial + 18));
+    add(c, s, -1, 44);
+    s.setOnSeekBarChangeListener(
+        new SeekBar.OnSeekBarChangeListener() {
+          public void onStartTrackingTouch(SeekBar b) {}
+
+          public void onStopTrackingTouch(SeekBar b) {}
+
+          public void onProgressChanged(SeekBar b, int v, boolean user) {
+            if (user) {
+              float db = v - 18;
+              store.prefs.edit().putFloat(key, db).apply();
+              t.setText(label + ": " + db + " dB");
+              if (playback != null) playback.applyGain();
+            }
+          }
+        });
+  }
+
+  void eqDialog() {
+    if (playback == null || playback.eq == null) {
+      toast("Start a track to initialize your device equalizer.");
+      return;
+    }
+    android.media.audiofx.Equalizer eq = playback.eq;
+    LinearLayout c = column();
+    c.setPadding(dp(18), dp(7), dp(18), dp(7));
+    check(
+        c,
+        "Enable equalizer",
+        "eq_enabled",
+        false,
+        () -> {
+          if (playback != null) playback.applyEq();
+        });
+    ArrayList<SeekBar> sliders = new ArrayList<>();
+    try {
+      short[] range = eq.getBandLevelRange();
+      int min = range[0], max = range[1];
+      for (short i = 0; i < eq.getNumberOfBands(); i++) {
+        final int n = i;
+        int hz = eq.getCenterFreq(i) / 1000;
+        TextView l = txt(hz + " Hz • " + (store.prefs.getInt("eq_" + i, 0) / 100f) + " dB", 13, fg);
+        add(c, l, -1, -2);
+        SeekBar s = new SeekBar(this);
+        s.setMax(max - min);
+        s.setProgress(store.prefs.getInt("eq_" + i, 0) - min);
+        add(c, s, -1, 40);
+        sliders.add(s);
+        s.setOnSeekBarChangeListener(
+            new SeekBar.OnSeekBarChangeListener() {
+              public void onStartTrackingTouch(SeekBar b) {}
+
+              public void onStopTrackingTouch(SeekBar b) {}
+
+              public void onProgressChanged(SeekBar b, int v, boolean u) {
+                if (u) {
+                  store.prefs.edit().putInt("eq_" + n, v + min).apply();
+                  l.setText(hz + " Hz • " + ((v + min) / 100f) + " dB");
+                  if (playback != null) playback.applyEq();
+                }
+              }
+            });
+      }
+    } catch (Exception ignored) {
+    }
+    ScrollView scroll = new ScrollView(this);
+    scroll.addView(c);
+    dialogBuilder()
+        .setTitle("Device equalizer")
+        .setView(scroll)
+        .setNeutralButton(
+            "Reset",
+            (d, p) -> {
+              for (int i = 0; i < sliders.size(); i++)
+                store.prefs.edit().putInt("eq_" + i, 0).apply();
+              if (playback != null) playback.applyEq();
+            })
+        .setPositiveButton(
+            "Done",
+            (d, p) -> {
+              if (screen.equals("settings")) showSettings();
+            })
+        .show();
+  }
+
+  String installedVersion() {
+    try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+    catch (PackageManager.NameNotFoundException e) { return "Unknown"; }
+  }
+
+  void appUpdates() {
+    if (pendingUpdate != null) {
+      String verified = pendingUpdate;
+      pendingUpdate = null; // The install prompt can restore it.
+      if (UpdateFiles.safeName(verified) && new File(AppUpdater.directory(this), verified).isFile()) {
+        offerInstall(verified);
+        return;
+      }
+    }
+    LinearLayout pane = column();
+    pane.setPadding(dp(18), dp(6), dp(18), dp(3));
+    add(pane, txt("Installed: " + installedVersion(), 15, fg), -1, -2);
+    EditText repoField = new EditText(this);
+    repoField.setTextColor(fg);
+    repoField.setHintTextColor(muted);
+    repoField.setSingleLine(true);
+    repoField.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+        | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+    repoField.setHint("GitHub release repository: owner/repo");
+    repoField.setText(store.prefs.getString("update_repo", ""));
+    add(pane, repoField, -1, 50);
+    add(pane, txt("Only use a repo you trust. Until one is configured, get the APK from your Library.", 13, muted), -1, -2);
+    Switch launch = new Switch(this);
+    launch.setText("Check on launch (at most daily)");
+    launch.setTextColor(fg);
+    launch.setChecked(store.prefs.getBoolean("update_auto", false));
+    add(pane, launch, -1, 50);
+    AlertDialog dialog = dialogBuilder().setTitle("App updates").setView(pane)
+        .setPositiveButton("Save & check", null)
+        .setNeutralButton("Library", (d, w) -> {
+          try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://chatgpt.com/library"))); }
+          catch (ActivityNotFoundException e) { toast("Open your ChatGPT Library in a browser"); }
+        }).setNegativeButton("Close", null).create();
+    dialog.show();
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+      try {
+        String text = repoField.getText().toString().trim();
+        String repo = text.isEmpty() ? "" : UpdateSpec.repository(text);
+        SharedPreferences.Editor edit = store.prefs.edit();
+        if (!repo.equals(store.prefs.getString("update_repo", ""))) edit.remove("update_checked");
+        edit.putString("update_repo", repo).putBoolean("update_auto", !repo.isEmpty() && launch.isChecked()).apply();
+        dialog.dismiss();
+        if (!repo.isEmpty()) checkUpdate(repo, false);
+        else toast("Update feed cleared");
+      } catch (IllegalArgumentException e) { repoField.setError(e.getMessage()); }
+    });
+  }
+
+  void checkOnLaunch() {
+    if (!store.prefs.getBoolean("update_auto", false)) return;
+    String repo = store.prefs.getString("update_repo", "");
+    long now = System.currentTimeMillis(), last = store.prefs.getLong("update_checked", 0);
+    if (!repo.isEmpty() && (now < last || now - last >= 86400000)) checkUpdate(repo, true);
+  }
+
+  void checkUpdate(String repo, boolean quiet) {
+    if (updateBusy || updateWorker.isShutdown()) {
+      if (!quiet) toast("An update check is already running");
+      return;
+    }
+    updateBusy = true;
+    store.prefs.edit().putLong("update_checked", System.currentTimeMillis()).apply();
+    if (!quiet) toast("Checking for Fooyang updates…");
+    updateWorker.execute(() -> {
+      AppUpdater.Offer found = null;
+      String error = null;
+      try { found = new AppUpdater(this).check(repo); }
+      catch (Exception e) {
+        error = e instanceof IOException || e instanceof IllegalArgumentException
+            ? e.getMessage() : "The release manifest could not be read.";
+      }
+      AppUpdater.Offer offer = found;
+      String problem = error;
+      runOnUiThread(() -> {
+        updateBusy = false;
+        if (closing || !updateVisible || !repo.equals(store.prefs.getString("update_repo", ""))) return;
+        if (problem != null) { if (!quiet) toast(problem); return; }
+        if (offer == null) { if (!quiet) toast("No newer update is available"); return; }
+        dialogBuilder().setTitle("Fooyang " + offer.spec.versionName)
+            .setMessage("A newer build is available from " + repo
+                + ". The app checks the download and signing certificate before Android installs it.")
+            .setPositiveButton("Download", (d, w) -> downloadUpdate(offer))
+            .setNegativeButton("Later", null).show();
+      });
+    });
+  }
+
+  void downloadUpdate(AppUpdater.Offer offer) {
+    if (updateBusy || updateWorker.isShutdown()) return;
+    updateBusy = true;
+    toast("Downloading and verifying update…");
+    updateWorker.execute(() -> {
+      String filename = null;
+      String error = null;
+      try { filename = new AppUpdater(this).download(offer).getName(); }
+      catch (Exception e) {
+        error = e instanceof IOException ? e.getMessage() : "Android could not verify the update.";
+      }
+      String ready = filename, problem = error;
+      runOnUiThread(() -> {
+        updateBusy = false;
+        if (closing) return;
+        if (ready != null) {
+          pendingUpdate = ready;
+          if (updateVisible) offerInstall(ready);
+        } else if (updateVisible) toast(problem == null ? "The update could not be downloaded" : problem);
+      });
+    });
+  }
+
+  void offerInstall(String verifiedName) {
+    if (!UpdateFiles.safeName(verifiedName) || !new File(AppUpdater.directory(this), verifiedName).isFile()) {
+      pendingUpdate = null;
+      toast("The verified download is no longer stored. Check again.");
+      return;
+    }
+    pendingUpdate = verifiedName;
+    dialogBuilder().setTitle("Update verified")
+        .setMessage("Install the downloaded update over the current version. Android will handle installation.")
+        .setPositiveButton("Open installer", (d, w) -> {
+          try {
+            if (!getPackageManager().canRequestPackageInstalls()) {
+              Intent enable = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                  Uri.parse("package:" + getPackageName()));
+              startActivityForResult(enable, ALLOW_UPDATE_INSTALL);
+              return;
+            }
+            Uri uri = UpdateFiles.uri(this, verifiedName);
+            Intent install = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, UpdateFiles.APK_TYPE)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            install.setClipData(ClipData.newRawUri("Verified Fooyang update", uri));
+            startActivity(install);
+            pendingUpdate = null;
+          } catch (ActivityNotFoundException | SecurityException e) {
+            toast("Android could not open its package installer");
+          }
+        }).setNegativeButton("Later", (d, w) -> pendingUpdate = null).show();
+  }
+
+  void about() {
+    dialogBuilder()
+        .setTitle("Fooyang • alpha")
+        .setMessage(
+            getString(org.fooyin.mobile.unofficial.R.string.app_description) + "\n\n"
+                + "Fooyang adapts parts of fooyin 0.16.2 for Android.\n\n"
+                + "GPL-3.0-or-later. Portions of ReplayGain, shuffle ordering and formatting logic"
+                + " adapted from upstream fooyin by Luke Taylor. Native Android UI and MediaPlayer"
+                + " backend.\n\n"
+                + "No ads or telemetry. Internet is used only for optional GitHub release checks and APK downloads.\n\n"
+                + "Not the desktop playback engine: codec support, audio output, and gapless"
+                + " behavior depend on the device.\n\n"
+                + "Upstream: github.com/fooyin/fooyin")
+        .setPositiveButton("Close", null)
+        .show();
+  }
+
+  AlertDialog.Builder dialogBuilder() {
+    return new AlertDialog.Builder(
+        this,
+        store.prefs.getString("theme", "Graphite").equals("Light")
+            ? android.R.style.Theme_Material_Light_Dialog_Alert
+            : android.R.style.Theme_Material_Dialog_Alert);
+  }
+
+  void toast(String s) {
+    Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+  }
+
+  @Override
+  public void onBackPressed() {
+    if (!screen.equals("library")) {
+      showLibrary();
+    } else if (group != null) {
+      group = null;
+      search = "";
+      showLibrary();
+    } else super.onBackPressed();
+  }
+}
