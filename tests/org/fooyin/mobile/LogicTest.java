@@ -132,6 +132,16 @@ public final class LogicTest {
     check(fresh.next(Collections.singletonList(a), 0, false, 0) == -1, "one track ends when repeat is off");
     check(fresh.next(Collections.singletonList(a), 0, false, 1) == 0, "one track repeats in Repeat all");
     check(fresh.next(Collections.emptyList(), -1, true, 0) == -1, "empty pool cannot draw");
+    List<String> defaultTabs = Arrays.asList("Tracks", "Albums", "Artists",
+        "Album artists", "Folders", "Genres", "Playlists");
+    check(LibraryCategories.restore("").equals(defaultTabs), "default category order");
+    List<String> reorderedTabs = Arrays.asList("Playlists", "Genres", "Albums",
+        "Tracks", "Artists", "Album artists", "Folders");
+    check(LibraryCategories.restore(String.join("|", reorderedTabs)).equals(reorderedTabs),
+        "category order persists");
+    check(LibraryCategories.restore("Playlists|unknown|Playlists|Tracks").equals(Arrays.asList(
+        "Playlists", "Tracks", "Albums", "Artists", "Album artists", "Folders", "Genres")),
+        "invalid categories never hide or duplicate tabs");
     check(FooyinLogic.coverFit(580, 387, 310, 72, 242) == 193, "cover shrinks to fit");
     check(FooyinLogic.coverFit(900, 387, 310, 72, 242) == 242, "cover stays bounded");
     check(FooyinLogic.coverFit(410, 387, 310, 72, 242) == 72, "allow access via scrolling in short windows");
@@ -274,7 +284,7 @@ public final class LogicTest {
         && ArtworkRequest.scaleEdge(600, 1200, 320) == 160
         && ArtworkRequest.scaleEdge(24, 24, 320) == 24, "artwork size bound and aspect ratio");
     System.out.println(
-        "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle and random order, update validation, loudness and sample peak, FLAC"
+        "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle and random order, library category order, update validation, loudness and sample peak, FLAC"
             + " and ID3 tag parsing, LRC synchronization, continuous seek, reversed PCM, artwork request ordering");
   }
 }

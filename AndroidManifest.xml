@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.fooyin.mobile.unofficial" android:versionCode="18" android:versionName="0.2.2-beta">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.fooyin.mobile.unofficial" android:versionCode="19" android:versionName="0.2.3-beta">
   <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
   <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
   <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
@@ -24,5 +24,6 @@
     <provider android:name="org.fooyin.mobile.UpdateFiles" android:authorities="org.fooyin.mobile.unofficial.updates" android:exported="false" android:grantUriPermissions="true"/>
     <service android:name="org.fooyin.mobile.PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" android:stopWithTask="false"/>
     <service android:name="org.fooyin.mobile.GainScanService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" android:stopWithTask="false"/>
+    <service android:name="org.fooyin.mobile.LibraryScanService" android:exported="false" android:foregroundServiceType="dataSync" android:stopWithTask="false"/>
   </application>
 </manifest>

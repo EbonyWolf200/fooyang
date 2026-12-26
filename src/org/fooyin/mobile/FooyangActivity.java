@@ -42,7 +42,9 @@ public final class FooyangActivity extends Activity {
   final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
   boolean updateBusy, updateVisible;
   String pendingUpdate;
-  AlertDialog gainProgress;
+  AlertDialog gainProgress, libraryProgress;
+  LibraryScanService.Job appliedLibraryJob;
+  boolean deferredLibraryRefresh;
   final ExecutorService worker = Executors.newSingleThreadExecutor();
   final Handler handler = new Handler(Looper.getMainLooper());
   LinearLayout root, mini;
@@ -79,7 +81,7 @@ public final class FooyangActivity extends Activity {
   int artRequest;
   int scanGeneration = 0;
   boolean scanning = false;
-  static final int AUDIO = 31, IMPORT = 32, LYRICS = 33, COVER = 34;
+  static final int AUDIO = 31, IMPORT = 32, LYRICS = 33, COVER = 34, AUDIO_RESCAN = 42;
   String lyricsFor = "";
   final Runnable tick =
       new Runnable() {
@@ -91,6 +93,10 @@ public final class FooyangActivity extends Activity {
   final BroadcastReceiver changed =
       new BroadcastReceiver() {
         public void onReceive(Context c, Intent i) {
+          if (LibraryScanService.CHANGED.equals(i.getAction())) {
+            acceptManualScan();
+            return;
+          }
           updatePlayer();
           if (screen.equals("queue")) refreshRows();
         }
@@ -137,11 +143,13 @@ public final class FooyangActivity extends Activity {
     updateVisible = true;
     refreshDynamicTheme();
     IntentFilter f = new IntentFilter(PlaybackService.ACTION);
+    f.addAction(LibraryScanService.CHANGED);
     if (Build.VERSION.SDK_INT >= 33) registerReceiver(changed, f, Context.RECEIVER_NOT_EXPORTED);
     else registerReceiver(changed, f);
     binding = bindService(new Intent(this, PlaybackService.class), connection, BIND_AUTO_CREATE);
     handler.post(tick);
-    if (!scanning) scan();
+    boolean applied = acceptManualScan();
+    if (!applied && !scanning && !manualScanRunning()) scan();
     showScanFromIntent(getIntent());
     checkOnLaunch();
   }
@@ -154,7 +162,17 @@ public final class FooyangActivity extends Activity {
   }
 
   private void showScanFromIntent(Intent intent) {
-    if (intent == null || !GainScanService.OPEN.equals(intent.getAction())) return;
+    if (intent == null) return;
+    if (LibraryScanService.OPEN.equals(intent.getAction())) {
+      intent.setAction(null);
+      LibraryScanService.Job libraryJob = LibraryScanService.latest();
+      if (libraryJob != null) {
+        acceptManualScan();
+        showLibraryScanProgress(libraryJob);
+      }
+      return;
+    }
+    if (!GainScanService.OPEN.equals(intent.getAction())) return;
     intent.setAction(null);
     GainScanService.Job job = GainScanService.latest();
     if (job != null) showGainProgress(job);
@@ -185,6 +203,7 @@ public final class FooyangActivity extends Activity {
     updateWorker.shutdownNow();
     thumbWorker.shutdownNow();
     if (gainProgress != null) gainProgress.dismiss();
+    if (libraryProgress != null) libraryProgress.dismiss();
     worker.shutdownNow();
     super.onDestroy();
   }
@@ -264,27 +283,75 @@ public final class FooyangActivity extends Activity {
         : Manifest.permission.READ_EXTERNAL_STORAGE;
   }
 
+  boolean hasAudioPermission() {
+    return checkSelfPermission(audioPermission()) == PackageManager.PERMISSION_GRANTED;
+  }
+
   void requestAudio() {
-    if (checkSelfPermission(audioPermission()) != PackageManager.PERMISSION_GRANTED)
-      requestPermissions(new String[] {audioPermission()}, AUDIO);
-    else scan();
+    if (!hasAudioPermission()) requestPermissions(new String[] {audioPermission()}, AUDIO);
+  }
+
+  void audioPermissionAction() {
+    if (hasAudioPermission()) {
+      dialogBuilder().setTitle("Audio permission")
+          .setMessage("Permission is already granted. Fooyang can access your local music.")
+          .setPositiveButton("OK", null).show();
+    } else requestAudio();
   }
 
   @Override
   public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
     super.onRequestPermissionsResult(request, permissions, results);
-    if (request == AUDIO) {
-      scan();
-      if (results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED)
+    if (request == AUDIO || request == AUDIO_RESCAN) {
+      boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+      if (request == AUDIO_RESCAN && granted) rescanLibrary();
+      else scan();
+      if (!granted && results.length > 0)
         toast("You can still add files using the file picker.");
     }
   }
 
+  boolean manualScanRunning() {
+    LibraryScanService.Job job = LibraryScanService.latest();
+    return job != null && job.running();
+  }
+
+  private void applyLibrary(ArrayList<Track> result) {
+    library = result;
+    artByAlbum.clear();
+    for (Track t : library) {
+      if (t.album.equals("Unknown album")) continue;
+      ArrayList<Track> group = artByAlbum.computeIfAbsent(t.albumKey(), ignored -> new ArrayList<>());
+      if (group.size() < 5) group.add(t);
+    }
+    invalidateThumbs();
+    if (screen.equals("library") || screen.equals("queue")) refreshRows();
+  }
+
+  boolean acceptManualScan() {
+    LibraryScanService.Job job = LibraryScanService.latest();
+    if (job == null || job.running() || job == appliedLibraryJob) return false;
+    appliedLibraryJob = job;
+    if (job.result != null) {
+      scanning = false;
+      applyLibrary(job.result);
+    }
+    if (deferredLibraryRefresh) {
+      deferredLibraryRefresh = false;
+      scan();
+    } else if (screen.equals("library") || screen.equals("queue")) refreshRows();
+    return job.result != null;
+  }
+
   void scan() {
     if (worker.isShutdown()) return;
+    if (manualScanRunning()) {
+      deferredLibraryRefresh = true;
+      return;
+    }
     int gen = ++scanGeneration;
     scanning = true;
-    if (status != null) status.setText("Scanning music…");
+    if (status != null && screen.equals("library")) status.setText("Scanning music…");
     worker.execute(
         () -> {
           ArrayList<Track> scanned;
@@ -294,21 +361,81 @@ public final class FooyangActivity extends Activity {
             scanned = store.readTracks("imports");
           }
           final ArrayList<Track> result = scanned;
-          runOnUiThread(
-              () -> {
-                if (closing || gen != scanGeneration) return;
-                library = result;
-                artByAlbum.clear();
-                for (Track t : library) {
-                  if (t.album.equals("Unknown album")) continue;
-                  ArrayList<Track> group = artByAlbum.computeIfAbsent(t.albumKey(), ignored -> new ArrayList<>());
-                  if (group.size() < 5) group.add(t);
-                }
-                invalidateThumbs();
-                scanning = false;
-                if (screen.equals("library") || screen.equals("queue")) refreshRows();
-              });
+          runOnUiThread(() -> {
+            if (closing || gen != scanGeneration) return;
+            scanning = false;
+            applyLibrary(result);
+          });
         });
+  }
+
+  void rescanLibrary() {
+    if (!hasAudioPermission()) {
+      requestPermissions(new String[] {audioPermission()}, AUDIO_RESCAN);
+      return;
+    }
+    LibraryScanService.Job job = LibraryScanService.begin(this);
+    if (job.running()) {
+      scanGeneration++;
+      scanning = false;
+      if (screen.equals("library")) refreshRows();
+    }
+    showLibraryScanProgress(job);
+    requestScanNotifications();
+  }
+
+  private void requestScanNotifications() {
+    if (Build.VERSION.SDK_INT >= 33
+        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        && !store.prefs.getBoolean("rg_notification_asked", false)) {
+      store.prefs.edit().putBoolean("rg_notification_asked", true).apply();
+      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 41);
+    }
+  }
+
+  private void showLibraryScanProgress(LibraryScanService.Job job) {
+    if (libraryProgress != null) libraryProgress.dismiss();
+    LinearLayout pane = column();
+    pane.setPadding(dp(20), dp(12), dp(20), dp(8));
+    TextView label = txt("", 14, fg);
+    add(pane, label, -1, -2);
+    ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+    add(pane, bar, -1, 24);
+    TextView hint = txt("You can hide this window and keep browsing.", 12, muted);
+    add(pane, hint, -1, -2);
+    AlertDialog dialog = dialogBuilder().setTitle("Rescanning music library").setView(pane)
+        .setNegativeButton("Hide", null).setPositiveButton("Stop", null).create();
+    dialog.show();
+    libraryProgress = dialog;
+    Runnable refresh = new Runnable() {
+      @Override public void run() {
+        if (closing || !dialog.isShowing()) return;
+        boolean running = job.running();
+        label.setText(running ? job.progress() : job.report());
+        int total = job.total;
+        bar.setIndeterminate(total <= 0);
+        if (total > 0) {
+          bar.setMax(total);
+          bar.setProgress(Math.min(total, job.checked));
+        }
+        bar.setVisibility(running ? View.VISIBLE : View.GONE);
+        hint.setVisibility(running ? View.VISIBLE : View.GONE);
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setText(running ? "Hide" : "Close");
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setVisibility(running ? View.VISIBLE : View.GONE);
+        if (running) handler.postDelayed(this, 260);
+        else {
+          dialog.setTitle(job.outcome);
+          acceptManualScan();
+        }
+      }
+    };
+    dialog.setOnDismissListener(d -> {
+      handler.removeCallbacks(refresh);
+      if (libraryProgress == dialog) libraryProgress = null;
+    });
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v ->
+        LibraryScanService.stop(this, job));
+    refresh.run();
   }
 
   int dp(float n) {
@@ -495,10 +622,7 @@ public final class FooyangActivity extends Activity {
     HorizontalScrollView h = new HorizontalScrollView(this);
     h.setHorizontalScrollBarEnabled(false);
     LinearLayout tabs = row();
-    for (String cat :
-        new String[] {
-          "Tracks", "Albums", "Artists", "Album artists", "Folders", "Genres", "Playlists"
-        }) {
+    for (String cat : LibraryCategories.restore(store.prefs.getString("library_category_order", ""))) {
       TextView b =
           button(
               cat,
@@ -656,10 +780,10 @@ public final class FooyangActivity extends Activity {
             (d, p) -> {
               switch (p) {
                 case 0:
-                  scan();
+                  rescanLibrary();
                   break;
                 case 1:
-                  requestAudio();
+                  audioPermissionAction();
                   break;
                 case 2:
                   pickAudio();
@@ -897,7 +1021,7 @@ public final class FooyangActivity extends Activity {
                 Track.time(t.duration),
                 store.fav(t) ? "♥" : "♫"));
       }
-      status.setText(scanning ? "Scanning music…" : items.size() + " tracks");
+      status.setText(scanning || manualScanRunning() ? "Scanning music…" : items.size() + " tracks");
     }
     if (items.isEmpty()) {
       items.add(
@@ -2129,6 +2253,52 @@ public final class FooyangActivity extends Activity {
         .show();
   }
 
+  private void categoryOrderDialog() {
+    ArrayList<String> tabs = LibraryCategories.restore(store.prefs.getString("library_category_order", ""));
+    ScrollView scroll = new ScrollView(this);
+    LinearLayout rows = column();
+    rows.setPadding(dp(16), dp(3), dp(16), dp(10));
+    scroll.addView(rows);
+    Runnable draw = new Runnable() {
+      @Override public void run() {
+        rows.removeAllViews();
+        for (int i = 0; i < tabs.size(); i++) {
+          final int index = i;
+          String name = tabs.get(i);
+          LinearLayout row = row();
+          row.setPadding(0, dp(3), 0, dp(3));
+          weight(row, txt((i + 1) + ". " + name, 15, fg));
+          for (int direction : new int[]{-1, 1}) {
+            int target = i + direction;
+            TextView move = button(direction < 0 ? "↑" : "↓", () -> {
+              Collections.swap(tabs, index, target);
+              run();
+            });
+            move.setContentDescription("Move " + name + (direction < 0 ? " up" : " down"));
+            move.setEnabled(target >= 0 && target < tabs.size());
+            if (!move.isEnabled()) move.setAlpha(.35f);
+            add(row, move, 44, 44);
+          }
+          add(rows, row, -1, -2);
+        }
+      }
+    };
+    draw.run();
+    AlertDialog dialog = dialogBuilder().setTitle("Library category order").setView(scroll)
+        .setNegativeButton("Cancel", null)
+        .setNeutralButton("Reset", null)
+        .setPositiveButton("Save", (d, w) -> {
+          store.prefs.edit().putString("library_category_order", String.join("|", tabs)).apply();
+          libraryTabsScrollX = 0;
+        }).create();
+    dialog.show();
+    dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+      tabs.clear();
+      tabs.addAll(LibraryCategories.restore(""));
+      draw.run();
+    });
+  }
+
   void showSettings() {
     base("settings");
     header("Settings", true);
@@ -2200,9 +2370,11 @@ public final class FooyangActivity extends Activity {
         });
     section(c, "Library");
     check(c, "Include all indexed audio (not just music)", "all_audio", false, this::scan);
-    setting(c, "Rescan music library", "Internal and removable storage", this::scan);
+    setting(c, "Rescan music library", "Internal and removable storage", this::rescanLibrary);
+    setting(c, "Category order", "Reorder the tabs at the top of the library", this::categoryOrderDialog);
     setting(c, "Import audio files", "Use Android's file picker", this::pickAudio);
-    setting(c, "Audio permission", "Allow access to your local music", this::requestAudio);
+    setting(c, "Audio permission", hasAudioPermission() ? "Granted" : "Allow access to your local music",
+        this::audioPermissionAction);
     section(c, "About");
     setting(c, "App updates", "Installed: " + installedVersion(), this::appUpdates);
     setting(c, "About Fooyang", installedVersion() + " • GPL-3.0-or-later", this::about);
@@ -2538,12 +2710,7 @@ public final class FooyangActivity extends Activity {
     GainScanService.Job job = GainScanService.begin(this, tracks);
     if (job == null) return;
     showGainProgress(job);
-    if (Build.VERSION.SDK_INT >= 33
-        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        && !store.prefs.getBoolean("rg_notification_asked", false)) {
-      store.prefs.edit().putBoolean("rg_notification_asked", true).apply();
-      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 41);
-    }
+    requestScanNotifications();
   }
 
   void showGainProgress(GainScanService.Job job) {

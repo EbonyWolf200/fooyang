@@ -5,6 +5,8 @@ import android.database.Cursor;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
+import android.os.CancellationSignal;
+import android.os.OperationCanceledException;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import java.util.*;
@@ -19,24 +21,45 @@ final class LibraryStore {
     prefs = ctx.getSharedPreferences("fooyin_mobile", Context.MODE_PRIVATE);
   }
 
-  ArrayList<Track> scan() {
+  interface ScanProgress {
+    void update(String volume, int checked, int total, int found);
+    void unavailable();
+  }
+
+  ArrayList<Track> scan() { return scan(null, null); }
+
+  ArrayList<Track> scan(CancellationSignal cancel, ScanProgress progress) {
     LinkedHashMap<String, Track> found = new LinkedHashMap<>();
+    String where = prefs.getBoolean("all_audio", false) ? null : "is_music != 0";
     if (Build.VERSION.SDK_INT >= 29) {
       for (String volume : MediaStore.getExternalVolumeNames(ctx))
         scanVolume(
             MediaStore.Audio.Media.getContentUri(volume),
             found,
-            "external_primary".equals(volume) ? "Internal storage" : volume);
-    } else scanVolume(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, found, "Storage");
+            "external_primary".equals(volume) ? "Internal storage" : volume,
+            where, cancel, progress);
+    } else scanVolume(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, found, "Storage", where, cancel, progress);
+    if (cancel != null) cancel.throwIfCanceled();
+    if (progress != null) progress.update("Checking imported files", 0, 0, found.size());
     for (Track t : readTracks("imports")) found.putIfAbsent(t.uri, t);
     return new ArrayList<>(found.values());
   }
 
-  private void scanVolume(Uri root, Map<String, Track> found, String volume) {
-    String where = prefs.getBoolean("all_audio", false) ? null : "is_music != 0";
-    try (Cursor c = ctx.getContentResolver().query(root, null, where, null, null)) {
-      if (c == null) return;
+  private void scanVolume(Uri root, Map<String, Track> found, String volume, String where,
+      CancellationSignal cancel, ScanProgress progress) {
+    String progressVolume = "Internal storage".equals(volume) || "Storage".equals(volume)
+        ? volume : "Removable storage";
+    if (progress != null) progress.update(progressVolume, 0, 0, found.size());
+    try (Cursor c = ctx.getContentResolver().query(root, null, where, null, null, cancel)) {
+      if (c == null) {
+        if (progress != null) progress.unavailable();
+        return;
+      }
+      int count = progress == null ? 0 : c.getCount(), checked = 0;
+      if (progress != null) progress.update(progressVolume, 0, count, found.size());
       while (c.moveToNext()) {
+        if (progress != null) checked++;
+        if (cancel != null && (checked & 31) == 1) cancel.throwIfCanceled();
         long id = num(c, "_id");
         String rel = str(c, "relative_path");
         if (rel.isEmpty()) {
@@ -63,8 +86,12 @@ final class LibraryStore {
                 track,
                 (int) num(c, "year"));
         found.put(t.uri, t);
+        if (progress != null) progress.update(progressVolume, checked, count, found.size());
       }
-    } catch (Exception ignored) {
+    } catch (OperationCanceledException canceled) {
+      if (progress != null) throw canceled;
+    } catch (RuntimeException unavailable) {
+      if (progress != null) progress.unavailable();
     }
   }
 
