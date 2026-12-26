@@ -1,0 +1,164 @@
+# Fooyang — Android music player (0.1.7 Alpha)
+
+The unofficial fooyin mobile companion.
+
+An experimental GPL-3.0-or-later Android adaptation of selected fooyin concepts
+and logic. This is **not** an official release and is **not** the full desktop
+C++/Qt player port. The UI, library integration, playback, Android audio output,
+and device equalizer are newly written against the Android platform SDK.
+
+## Install
+- Android 10 (API 29) or newer, no root. Pure Java/DEX; no native ABI restriction.
+- The APK is signed with a local development certificate. Enable installation
+  from your chosen file manager temporarily, install the APK, launch it, and
+  grant access to local audio. Disable unknown-app installation again afterward.
+- The library includes MediaStore-indexed music on internal and removable
+  storage. Use the menu to rescan, grant permission, or import individual files
+  through Android's document picker.
+- No ads or telemetry. Audio and preferences remain local. Network access is used only for the opt-in GitHub updater.
+
+## Implemented in this alpha
+- Tracks, albums, artists, album artists, folders, genres and playlists; search
+  and multiple sort orders.
+- Queue, play-next, shuffle/repeat, progress restore, favorites, ratings and
+  local play counts; playlist creation, removal and renaming.
+- Native local playback, lock-screen/media notification controls, audio focus,
+  headphone disconnect handling and background service.
+- Preloading the next MediaPlayer for best-effort gapless playback, embedded
+  album artwork, seek controls, sleep timer, independent speed and pitch.
+- Track/album/playback-order ReplayGain selection, clipping prevention and
+  preamp controls; common FLAC Vorbis comments and ID3v2.3/2.4 TXXX tags.
+- Platform-provided equalizer bands where available; Graphite, AMOLED and Light
+  themes; small FooScript-style display formatting subset.
+- Local TXT lyrics and timestamped LRC lyrics (import from the Lyrics dialog).
+
+## Important limitations
+- Playback uses Android MediaPlayer, not the fooyin desktop engine or FFmpeg.
+  Codecs depend on the device. FLAC/MP3/AAC/Opus are common; desktop-only codecs,
+  CUE sheets, archives, CD features, converter, tagging and verification are
+  not implemented. USB exclusive/bit-perfect playback is not implemented.
+- Preloading is a best-effort MediaPlayer feature; gapless transitions are not
+  guaranteed. Disabled at non-default speed/pitch.
+- ReplayGain reads common existing tags and can also measure untagged tracks.
+  Playback attenuates via MediaPlayer volume; positive boosts are capped at
+  unity. Peak protection applies before EQ; it cannot guarantee no clipping
+  during later processing. Tags and automatic scans are asynchronous.
+- Some metadata columns depend on MediaStore; virtual folder paths and manually
+  imported file entries are not the full desktop directory browser.
+- FooScript support is a limited display-only subset rather than the original
+  parser/runtime. No automatic smart playlists or desktop plugins.
+- Background playback, Dolby/device DSP, USB devices, actual codec playback,
+  and touch layout have not been device-tested. This is an alpha, not a
+  production release.
+
+## Alpha 0.1.7
+
+- **Settings → Appearance → App emblem** switches the Android launcher icon
+  and the no-cover placeholder between the monochrome wolf, original mint wolf,
+  and classic equalizer. Launchers may take a moment to refresh.
+
+## Alpha 0.1.6
+
+- The original wolf emblem now uses a monochrome black, white, and gray palette.
+- Added “The unofficial fooyin mobile companion.” as the app description.
+
+## Alpha 0.1.5
+
+- Fooyin Mobile is now **Fooyang**, with an original wolf-head emblem.
+- The Android package ID, on-device data, signing certificate and release
+  feed format stay the same for in-place updates. The legacy filename for
+  release feed assets is intentional.
+- Fooyang remains an independent adaptation; it is not endorsed by fooyin or
+  affiliated with foobar2000.
+
+## Alpha 0.1.4
+
+- **Settings → App updates** can use a user-selected public GitHub mobile
+  release repository. Enter `owner/repo`; no feed is preconfigured.
+- Checking is manual by default. The optional launch check runs no more than
+  once a day. A new update still needs the user's download and install approval.
+- Before offering installation, the app checks the manifest size and SHA-256,
+  the Android package ID, a strictly newer version, and the same signing
+  certificate as the installed APK. It uses Android's package installer.
+- The app does not translate, execute, or directly install upstream fooyin
+  source. Upstream automation produces an impact report for reviewed Android
+  ports. See the release automation guide.
+
+## Alpha 0.1.3
+
+- Tracks, Albums, Artists, and Album artists show locally available cover
+  thumbnails. Artist rows use a representative album cover. Track rows try a
+  local override, their own cover, then art from other tracks on the album.
+- Now Playing uses a smaller layout and sizes the cover around the controls.
+  Short windows and large accessibility text can still scroll.
+- Settings → App updates shows the installed version and opens ChatGPT's
+  Library in a browser. It does not check for or download releases itself.
+  The player adds no Internet or installer permission.
+
+## Alpha 0.1.2
+
+- In **Settings → ReplayGain → Scan…**, scan the current track or music library.
+  Enable **Auto-scan tracks missing gain** to measure new tracks as you play
+  them. Android's decoder must support the file, and the scanner currently
+  measures mono/stereo only; it reports unavailable or silent tracks separately.
+- The scanner uses BS.1770 K-weighted gated loudness at ReplayGain's -18 LUFS
+  target and records sample peak (not oversampled true peak). It stores track
+  results privately in the app and does not write metadata or audio files.
+  Existing track tags take priority. Album mode can still use existing album
+  tags; the scanner does not calculate album-wide loudness.
+- Larger Previous/Next controls. Use **Edit shortcuts** in Now Playing to
+  assign, reorder, or hide each of the four shortcut slots.
+- Loudness reference: https://www.itu.int/rec/R-REC-BS.1770 and
+  https://wiki.hydrogenaudio.org/index.php?title=Revised_ReplayGain_specification
+
+## Alpha 0.1.1
+
+- Now Playing artwork tries a user-selected local cover, embedded artwork,
+  Android's library thumbnail, and then embedded art from other album tracks.
+  Use **Album art…** to choose a local image or restore automatic artwork.
+- Queue shows the active playback order with the current track marked. Shuffle
+  and queue edits refresh the view; removing a row doesn't reshuffle the rest.
+  The current shuffle order is retained across app restarts.
+
+## Build from source
+
+Java 21 runtime, Eclipse ECJ compiler (3.39.0), Android SDK Platform 35,
+Android Build Tools 35 (aapt2, d8, zipalign, apksigner), keytool and zip are
+used by the dependency-light build script. No Gradle or third-party player SDK
+is required.
+
+Set the actual paths before building, for example:
+
+```sh
+export ANDROID_JAR="$ANDROID_SDK_ROOT/platforms/android-35/android.jar"
+export BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+export ECJ_JAR=/path/to/ecj-3.39.0.jar
+# Optional: use a developer-owned signing keystore for updates.
+./build.sh
+```
+
+The script creates build/fooyang-v0.1.7-alpha.apk. By default, it creates
+a local development key if none exists. The signing key is intentionally
+excluded from this source archive. Keep a signing key private. Android will
+not install a later build with a different signing certificate as an update.
+
+To run JVM-level tests after building:
+```sh
+./test.sh
+```
+
+## Provenance and license
+
+Upstream fooyin 0.16.2, commit 400c61be71eb1d80a7e4347bf954df38b568b679:
+https://github.com/fooyin/fooyin/tree/400c61be71eb1d80a7e4347bf954df38b568b679
+
+FooyinLogic.java contains Java adaptations of selected upstream algorithmic
+logic from these files:
+- src/core/engine/output/postprocessor/replaygainprocessor.cpp
+- src/core/playback/playbackorder.cpp
+- src/core/scripting/functions/stringfuncs.cpp
+
+Copyright © 2023–2026 Luke Taylor for adapted portions, as indicated in source.
+The remaining code is a newly developed Android adaptation; distributed under
+GPL-3.0-or-later. The matching complete source, build instructions, and license
+are included here. See LICENSE. Upstream developers have not endorsed this app.
