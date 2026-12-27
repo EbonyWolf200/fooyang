@@ -1,4 +1,4 @@
-# Fooyang — Android music player (0.2.5 Beta)
+# Fooyang — Android music player (0.2.6 Beta)
 
 The unofficial fooyin mobile companion.
 
@@ -49,6 +49,14 @@ and device equalizer are newly written against the Android platform SDK.
   parser/runtime. No automatic smart playlists or desktop plugins.
 - Device DSP, USB behavior, and codec support vary by device. This is a beta,
   not a production release.
+
+## Beta 0.2.6
+
+- **Settings → Appearance → App emblem** adds a textured Black-and-white
+  dragon (the new default) and a Mint dragon. The wolf and equalizer
+  choices are still available. Existing explicit emblem choices are retained.
+- Android themed launcher icons and the small media notification use a simplified
+  single-color dragon shape when a dragon emblem is selected.
 
 ## Beta 0.2.5
 
@@ -252,7 +260,7 @@ export ECJ_JAR=/path/to/ecj-3.39.0.jar
 ./build.sh
 ```
 
-The script creates build/fooyang-v0.2.5-beta.apk. By default, it creates
+The script creates build/fooyang-v0.2.6-beta.apk. By default, it creates
 a local development key if none exists. The signing key is intentionally
 excluded from this source archive. Keep a signing key private. Android will
 not install a later build with a different signing certificate as an update.

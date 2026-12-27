@@ -125,6 +125,13 @@ public final class FooyangActivity extends Activity {
     coverPickKey = b == null ? null : b.getString("coverPickKey");
     pendingUpdate = b == null ? null : b.getString("pendingUpdate");
     store = new LibraryStore(this);
+    // An explicit old grayscale choice has moved off the default launcher alias.
+    // Keep the existing alias for users who never chose an emblem.
+    if (emblemChoice() == EmblemChoice.WOLF
+        && getPackageManager().getComponentEnabledSetting(launcher(EmblemChoice.WOLF))
+            != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+      switchEmblem(EmblemChoice.WOLF);
+    }
     String oldUpdateRepo = store.prefs.getString("update_repo", null);
     if (oldUpdateRepo != null) {
       SharedPreferences.Editor edit = store.prefs.edit().remove("update_repo");
@@ -1599,7 +1606,7 @@ public final class FooyangActivity extends Activity {
     art.setScaleType(ImageView.ScaleType.CENTER_CROP);
     art.setBackground(round(panel, 20));
     art.setClipToOutline(true);
-    art.setImageResource(emblemDrawable(emblemIndex()));
+    art.setImageResource(emblemChoice().preview);
     add(body, art, size, size);
     art.setContentDescription("Album artwork options");
     art.setOnClickListener(v -> coverMenu());
@@ -1965,7 +1972,7 @@ public final class FooyangActivity extends Activity {
       if (!nextArt.equals(loadedArt)) {
         loadedArt = nextArt;
         artRequest++;
-        art.setImageResource(emblemDrawable(emblemIndex()));
+        art.setImageResource(emblemChoice().preview);
         if (t != null) loadArt(t, artRequest);
       }
     }
@@ -2475,7 +2482,7 @@ public final class FooyangActivity extends Activity {
     s.addView(c);
     weight(root, s);
     section(c, "Appearance");
-    setting(c, "App emblem", EMBLEMS[emblemIndex()], this::emblemDialog);
+    setting(c, "App emblem", emblemChoice().label, this::emblemDialog);
     setting(
         c,
         "Theme",
@@ -2633,27 +2640,22 @@ public final class FooyangActivity extends Activity {
     add(c, s, -1, -2);
   }
 
-  private static final String[] EMBLEMS = {"Black-and-white wolf", "Original mint wolf", "Classic equalizer"};
-  private static final String[] LAUNCHERS = {"org.fooyin.mobile.MainActivity",
-      "org.fooyin.mobile.MintLauncher", "org.fooyin.mobile.ClassicLauncher"};
-  private static final int[] EMBLEM_DRAWABLES = {
-      org.fooyin.mobile.unofficial.R.drawable.ic_app,
-      org.fooyin.mobile.unofficial.R.drawable.ic_app_mint,
-      org.fooyin.mobile.unofficial.R.drawable.ic_app_classic,
-  };
-
-  private int emblemIndex() {
-    int choice = store.prefs.getInt("emblem_index", 0);
-    return choice >= 0 && choice < EMBLEMS.length ? choice : 0;
+  private EmblemChoice emblemChoice() {
+    return EmblemChoice.fromId(store.prefs.getInt(EmblemChoice.KEY, EmblemChoice.DRAGON.id));
   }
 
-  private int emblemDrawable(int choice) { return EMBLEM_DRAWABLES[choice]; }
+  private ComponentName launcher(EmblemChoice choice) {
+    return new ComponentName(getPackageName(), choice.launcher);
+  }
 
   private void emblemDialog() {
-    ArrayAdapter<String> choices = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_single_choice, EMBLEMS) {
+    EmblemChoice[] choices = EmblemChoice.values();
+    String[] labels = new String[choices.length];
+    for (int i = 0; i < choices.length; i++) labels[i] = choices[i].label;
+    ArrayAdapter<String> adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_single_choice, labels) {
       @Override public View getView(int position, View v, ViewGroup parent) {
         CheckedTextView item = (CheckedTextView) super.getView(position, v, parent);
-        android.graphics.drawable.Drawable icon = getDrawable(emblemDrawable(position));
+        android.graphics.drawable.Drawable icon = getDrawable(choices[position].preview);
         if (icon != null) icon.setBounds(0, 0, dp(36), dp(36));
         item.setMinHeight(dp(53));
         item.setCompoundDrawablePadding(dp(12));
@@ -2662,9 +2664,10 @@ public final class FooyangActivity extends Activity {
       }
     };
     dialogBuilder().setTitle("App emblem")
-        .setSingleChoiceItems(choices, emblemIndex(), (d, selected) -> {
-          if (selected != emblemIndex() && switchEmblem(selected)) {
-            store.prefs.edit().putInt("emblem_index", selected).apply();
+        .setSingleChoiceItems(adapter, emblemChoice().ordinal(), (d, position) -> {
+          EmblemChoice selected = choices[position];
+          if (selected != emblemChoice() && switchEmblem(selected)) {
+            store.prefs.edit().putInt(EmblemChoice.KEY, selected.id).apply();
             toast("Emblem changed. Your launcher may take a moment to refresh.");
             if (screen.equals("settings")) showSettings();
           }
@@ -2672,24 +2675,22 @@ public final class FooyangActivity extends Activity {
         }).setNegativeButton("Cancel", null).show();
   }
 
-  private boolean switchEmblem(int selected) {
+  private boolean switchEmblem(EmblemChoice selected) {
     PackageManager pm = getPackageManager();
     int flags = PackageManager.DONT_KILL_APP;
     try {
       if (Build.VERSION.SDK_INT >= 33) {
         ArrayList<PackageManager.ComponentEnabledSetting> settings = new ArrayList<>();
-        for (int i = 0; i < LAUNCHERS.length; i++)
+        for (EmblemChoice choice : EmblemChoice.values())
           settings.add(new PackageManager.ComponentEnabledSetting(
-              new ComponentName(getPackageName(), LAUNCHERS[i]),
-              i == selected ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED, flags));
+              launcher(choice),
+              choice == selected ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                                 : PackageManager.COMPONENT_ENABLED_STATE_DISABLED, flags));
         pm.setComponentEnabledSettings(settings);
       } else {
-        pm.setComponentEnabledSetting(new ComponentName(getPackageName(), LAUNCHERS[selected]),
-            PackageManager.COMPONENT_ENABLED_STATE_ENABLED, flags);
-        for (int i = 0; i < LAUNCHERS.length; i++) if (i != selected)
-          pm.setComponentEnabledSetting(new ComponentName(getPackageName(), LAUNCHERS[i]),
-              PackageManager.COMPONENT_ENABLED_STATE_DISABLED, flags);
+        pm.setComponentEnabledSetting(launcher(selected), PackageManager.COMPONENT_ENABLED_STATE_ENABLED, flags);
+        for (EmblemChoice choice : EmblemChoice.values()) if (choice != selected)
+          pm.setComponentEnabledSetting(launcher(choice), PackageManager.COMPONENT_ENABLED_STATE_DISABLED, flags);
       }
       return true;
     } catch (RuntimeException e) {

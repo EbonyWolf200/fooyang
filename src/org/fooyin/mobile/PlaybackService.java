@@ -1132,7 +1132,8 @@ public final class PlaybackService extends Service {
     Track t = current();
     synchronizeArtwork(t, false);
     return new Notification.Builder(this, "playback")
-        .setSmallIcon(org.fooyin.mobile.unofficial.R.drawable.ic_wolf_mono)
+        .setSmallIcon(EmblemChoice.fromId(
+            store.prefs.getInt(EmblemChoice.KEY, EmblemChoice.DRAGON.id)).smallIcon)
         .setLargeIcon(mediaArtwork)
         .setContentTitle(t == null ? "Fooyang" : t.title)
         .setContentText(t == null ? "Nothing playing" : t.artist)
