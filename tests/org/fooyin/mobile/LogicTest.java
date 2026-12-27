@@ -29,6 +29,13 @@ public final class LogicTest {
     check(EmblemChoice.fromId(3) == EmblemChoice.DRAGON, "retains grayscale dragon");
     check(EmblemChoice.fromId(4) == EmblemChoice.MINT_DRAGON, "retains mint dragon");
 
+    UpdateSpec stable = new UpdateSpec(23, "1.0.0", "fooyin-mobile-v1.0.0.apk",
+        String.join("", Collections.nCopies(64, "a")), 1024);
+    check(UpdateSpec.newer(stable.versionCode, 22), "stable upgrade from 0.2.6 beta");
+    check("v1.0.0".equals(UpdateSpec.releaseTag(UpdateSpec.OFFICIAL_REPOSITORY,
+        UpdateSpec.pinnedAsset(UpdateSpec.OFFICIAL_REPOSITORY, "v1.0.0", UpdateSpec.MANIFEST))),
+        "stable upgrade manifest tag");
+
     Track t =
         new Track(
             "",

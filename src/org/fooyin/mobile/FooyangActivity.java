@@ -568,7 +568,7 @@ public final class FooyangActivity extends Activity {
     TextView a = txt(name, 26, fg);
     a.setTypeface(null, Typeface.BOLD);
     add(titles, a, -1, -2);
-    if (name.equals("Fooyang")) add(titles, txt("MOBILE  /  BETA", 10, muted), -1, -2);
+    if (name.equals("Fooyang")) add(titles, txt("MOBILE", 10, muted), -1, -2);
     weight(h, titles);
     if (name.equals("Fooyang")) {
       add(h, button("⚙", this::showSettings), 48, 44);
