@@ -78,6 +78,18 @@ final class GainScanner {
 
   int scan(Track t, FooyinLogic.Gain embedded, boolean truePeak) {
     if (!needsScan(t, embedded, truePeak)) return EXISTING;
+    return measure(t, truePeak);
+  }
+
+  int scanLibraryTrack(Track t, boolean truePeak) {
+    if (measured(t, truePeak)) return EXISTING;
+    // True-peak scanning does not need to parse tags: playback resolves
+    // embedded gain separately. Sample mode still skips already-tagged tracks.
+    if (!truePeak && TagReader.read(context, t).trackGain != null) return EXISTING;
+    return measure(t, truePeak);
+  }
+
+  private int measure(Track t, boolean truePeak) {
     try {
       LoudnessMeter meter = decode(t, truePeak);
       if (Thread.currentThread().isInterrupted()) throw new CancellationException();
@@ -94,14 +106,21 @@ final class GainScanner {
     }
   }
 
-  private static final class Pcm {
+  static final class Pcm {
     final int rate, channels, encoding, bytesPerSample;
     final LoudnessMeter meter;
 
     Pcm(MediaFormat fmt, boolean truePeak) {
-      rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
-      channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-      encoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
+      this(fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE),
+          fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+          fmt.getInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT),
+          truePeak);
+    }
+
+    Pcm(int rate, int channels, int encoding, boolean truePeak) {
+      this.rate = rate;
+      this.channels = channels;
+      this.encoding = encoding;
       switch (encoding) {
         case AudioFormat.ENCODING_PCM_8BIT: bytesPerSample = 1; break;
         case AudioFormat.ENCODING_PCM_16BIT: bytesPerSample = 2; break;
@@ -115,6 +134,18 @@ final class GainScanner {
 
     void read(ByteBuffer buffer) {
       buffer.order(ByteOrder.LITTLE_ENDIAN);
+      if (encoding == AudioFormat.ENCODING_PCM_16BIT) {
+        // The common decoder output: select the channel count once per buffer.
+        int frames = buffer.remaining() / (channels * 2);
+        if (channels == 2) {
+          for (int i = 0; i < frames; i++)
+            meter.frame(buffer.getShort() * 0x1.0p-15, buffer.getShort() * 0x1.0p-15);
+        } else {
+          for (int i = 0; i < frames; i++)
+            meter.frame(buffer.getShort() * 0x1.0p-15, 0);
+        }
+        return;
+      }
       while (buffer.remaining() >= channels * bytesPerSample) {
         double left = sample(buffer);
         meter.frame(left, channels == 2 ? sample(buffer) : 0);
@@ -174,8 +205,9 @@ final class GainScanner {
       long lastProgress = SystemClock.elapsedRealtime();
       while (!Thread.currentThread().isInterrupted()) {
         if (SystemClock.elapsedRealtime() - lastProgress > 10000) return null;
+        boolean fedInput = false;
         if (!sentEnd) {
-          int slot = codec.dequeueInputBuffer(5000);
+          int slot = codec.dequeueInputBuffer(0);
           if (slot >= 0) {
             ByteBuffer input = codec.getInputBuffer(slot);
             if (input == null) return null;
@@ -187,10 +219,13 @@ final class GainScanner {
                 sentEnd ? 0 : Math.max(0, in.getSampleTime()),
                 sentEnd ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
             if (!sentEnd) in.advance();
+            fedInput = true;
             lastProgress = SystemClock.elapsedRealtime();
           }
         }
-        int slot = codec.dequeueOutputBuffer(info, 5000);
+        // Don't wait after each packet while the decoder can still take input.
+        // Block briefly only when feeding it made no progress (also drains EOS).
+        int slot = codec.dequeueOutputBuffer(info, fedInput ? 0 : 5000);
         if (slot >= 0) {
           if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
             if (pcm == null) pcm = new Pcm(codec.getOutputFormat(slot), truePeak);

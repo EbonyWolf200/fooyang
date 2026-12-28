@@ -126,14 +126,10 @@ public final class GainScanService extends Service {
       for (Track track : tracks) {
         if (Thread.currentThread().isInterrupted()) throw new CancellationException();
         target.track = track.title;
-        if (scanner.measured(track, target.truePeak)) {
-          target.existing++;
-        } else {
-          int result = scanner.scan(track, TagReader.read(this, track), target.truePeak);
-          if (result == GainScanner.SCANNED) target.scanned++;
-          else if (result == GainScanner.EXISTING) target.existing++;
-          else target.failed++;
-        }
+        int result = scanner.scanLibraryTrack(track, target.truePeak);
+        if (result == GainScanner.SCANNED) target.scanned++;
+        else if (result == GainScanner.EXISTING) target.existing++;
+        else target.failed++;
         target.done++;
         long now = SystemClock.elapsedRealtime();
         if (now - lastNotice > 900) {

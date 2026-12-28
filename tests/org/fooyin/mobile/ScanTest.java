@@ -1,0 +1,111 @@
+package org.fooyin.mobile;
+
+import android.media.AudioFormat;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Random;
+
+public final class ScanTest {
+  private static void exact(double a, double b, String context) {
+    if (Double.doubleToLongBits(a) != Double.doubleToLongBits(b))
+      throw new AssertionError(context + ": " + a + " != " + b);
+  }
+
+  private static double signal(int shape, int i, Random random) {
+    switch (shape) {
+      case 0: return 0;
+      case 1: return i % 1237 == 0 ? 1 : (random.nextDouble() - .5) * .08;
+      case 2: return .99 * Math.sin(i * Math.PI / 2 + Math.PI / 4);
+      case 3: return random.nextDouble() * 2 - 1;
+      case 4: return i < 15 ? Double.NaN : (i % 65 >= 62 ? -.97 : .08);
+      default: return Math.scalb(random.nextDouble() - .5, -1021);
+    }
+  }
+
+  private static void peaks() {
+    for (int rate : new int[] { 44100, 48000, 96000, 192000 }) {
+      for (int channels : new int[] { 1, 2 }) {
+        for (int length : new int[] { 0, 1, 31, 32, 33, 1023, 1024, 1025 }) {
+          for (int shape = 0; shape < 6; shape++) {
+            Random random = new Random(3 + length);
+            TruePeakMeter actual = new TruePeakMeter(rate, channels);
+            ReferenceTruePeakMeter expected = new ReferenceTruePeakMeter(rate, channels);
+            for (int i = 0; i < length; i++) {
+              double l = signal(shape, i, random);
+              double r = signal(shape, i + 11, random) * (i < length / 3 ? .12 : 1);
+              actual.frame(l, r);
+              expected.frame(l, r);
+            }
+            exact(actual.finish(), expected.finish(), "true peak parity");
+            exact(actual.finish(), expected.finish(), "true peak repeated EOF");
+          }
+        }
+      }
+    }
+  }
+
+  private static void pcm() {
+    for (int channels : new int[] { 1, 2 }) {
+      for (boolean truePeak : new boolean[] { false, true }) {
+        GainScanner.Pcm actual = new GainScanner.Pcm(44100, channels,
+            AudioFormat.ENCODING_PCM_16BIT, truePeak);
+        LoudnessMeter expected = new LoudnessMeter(44100, channels, truePeak);
+        Random random = new Random(123);
+        ByteBuffer pcm = ByteBuffer.allocateDirect(8192).order(ByteOrder.LITTLE_ENDIAN);
+        for (int block = 0; block < 21; block++) {
+          pcm.clear();
+          pcm.putShort((short) 123); // Simulate a decoder buffer's nonzero offset.
+          for (int i = 0; i < 1001; i++) {
+            short left = (short) random.nextInt(), right = (short) random.nextInt();
+            pcm.putShort(left);
+            if (channels == 2) pcm.putShort(right);
+            expected.frame(left / 32768.0, channels == 2 ? right / 32768.0 : 0);
+          }
+          pcm.put((byte) 123); // Ignore an incomplete frame, as v1.0.0 did.
+          pcm.flip();
+          pcm.position(2);
+          actual.read(pcm);
+          if (pcm.remaining() != 1) throw new AssertionError("PCM frame boundary");
+        }
+        exact(actual.meter.lufs(), expected.lufs(), "PCM loudness parity");
+        exact(actual.meter.measuredPeak(), expected.measuredPeak(), "PCM peak parity");
+      }
+    }
+  }
+
+  private static void benchmark() {
+    for (int rate : new int[] {44100, 48000, 96000}) {
+      for (boolean varying : new boolean[] {true, false}) {
+        double[] left = new double[rate * 12], right = new double[left.length];
+        Random random = new Random(24);
+        for (int i = 0; i < left.length; i++) {
+          double level = varying && i % rate < rate * 3 / 4 ? .18 : .95;
+          left[i] = level * signal(varying ? 3 : 2, i, random);
+          right[i] = level * signal(varying ? 3 : 2, i + 1, random);
+        }
+        long before = 0, after = 0;
+        for (int run = 0; run < 6; run++) {
+          ReferenceTruePeakMeter baseline = new ReferenceTruePeakMeter(rate, 2);
+          TruePeakMeter optimized = new TruePeakMeter(rate, 2);
+          long start = System.nanoTime();
+          for (int i = 0; i < left.length; i++) baseline.frame(left[i], right[i]);
+          long middle = System.nanoTime();
+          for (int i = 0; i < left.length; i++) optimized.frame(left[i], right[i]);
+          long end = System.nanoTime();
+          exact(baseline.finish(), optimized.finish(), "benchmark parity");
+          if (run >= 2) { before += middle - start; after += end - middle; }
+        }
+        System.out.printf("%d Hz / %s: %.1f -> %.1f ms (%.2fx)%n", rate,
+            varying ? "varying level" : "steady loud tone", before / 4e6, after / 4e6,
+            before / (double) after);
+      }
+    }
+  }
+
+  public static void main(String[] args) {
+    peaks();
+    pcm();
+    System.out.println("ReplayGain scanner parity tests passed");
+    if (args.length > 0 && "--benchmark".equals(args[0])) benchmark();
+  }
+}

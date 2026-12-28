@@ -1,4 +1,4 @@
-# Fooyang — Android music player (1.0.0)
+# Fooyang — Android music player (1.0.1)
 
 The unofficial fooyin mobile companion.
 
@@ -48,6 +48,14 @@ and device equalizer are newly written against the Android platform SDK.
 - FooScript support is a limited display-only subset rather than the original
   parser/runtime. No automatic smart playlists or desktop plugins.
 - Device DSP, USB behavior, and codec support vary by device.
+
+## 1.0.1
+
+- Reduced decoder waits and added a fast path for common 16-bit PCM in both
+  ReplayGain scan modes.
+- True-peak scans skip interpolation only when it cannot raise the measured
+  peak. The filter, oversampling rates, and loudness calculation are unchanged.
+- Existing ReplayGain measurements are kept. No library-wide rescan is needed.
 
 ## 1.0.0
 
@@ -266,7 +274,7 @@ export ECJ_JAR=/path/to/ecj-3.39.0.jar
 ./build.sh
 ```
 
-The script creates build/fooyang-v1.0.0.apk. By default, it creates
+The script creates build/fooyang-v1.0.1.apk. By default, it creates
 a local development key if none exists. The signing key is intentionally
 excluded from this source archive. Keep a signing key private. Android will
 not install a later build with a different signing certificate as an update.
