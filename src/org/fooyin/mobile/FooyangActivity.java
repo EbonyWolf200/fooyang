@@ -125,13 +125,7 @@ public final class FooyangActivity extends Activity {
     coverPickKey = b == null ? null : b.getString("coverPickKey");
     pendingUpdate = b == null ? null : b.getString("pendingUpdate");
     store = new LibraryStore(this);
-    // An explicit old grayscale choice has moved off the default launcher alias.
-    // Keep the existing alias for users who never chose an emblem.
-    if (emblemChoice() == EmblemChoice.WOLF
-        && getPackageManager().getComponentEnabledSetting(launcher(EmblemChoice.WOLF))
-            != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
-      switchEmblem(EmblemChoice.WOLF);
-    }
+    reconcileEmblem();
     String oldUpdateRepo = store.prefs.getString("update_repo", null);
     if (oldUpdateRepo != null) {
       SharedPreferences.Editor edit = store.prefs.edit().remove("update_repo");
@@ -2641,7 +2635,7 @@ public final class FooyangActivity extends Activity {
   }
 
   private EmblemChoice emblemChoice() {
-    return EmblemChoice.fromId(store.prefs.getInt(EmblemChoice.KEY, EmblemChoice.DRAGON.id));
+    return EmblemChoice.fromId(store.prefs.getInt(EmblemChoice.KEY, EmblemChoice.WHITE_OUTLINE.id));
   }
 
   private ComponentName launcher(EmblemChoice choice) {
@@ -2673,6 +2667,21 @@ public final class FooyangActivity extends Activity {
           }
           d.dismiss();
         }).setNegativeButton("Cancel", null).show();
+  }
+
+  private void reconcileEmblem() {
+    EmblemChoice selected = emblemChoice();
+    PackageManager pm = getPackageManager();
+    for (EmblemChoice choice : EmblemChoice.values()) {
+      int state = pm.getComponentEnabledSetting(launcher(choice));
+      boolean enabled = state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+          || (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
+              && choice == EmblemChoice.WHITE_OUTLINE);
+      if (enabled != (choice == selected)) {
+        switchEmblem(selected);
+        return;
+      }
+    }
   }
 
   private boolean switchEmblem(EmblemChoice selected) {

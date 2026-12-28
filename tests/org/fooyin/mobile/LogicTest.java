@@ -21,13 +21,20 @@ public final class LogicTest {
   }
 
   public static void main(String[] args) throws Exception {
-    check(EmblemChoice.fromId(-1) == EmblemChoice.DRAGON, "unset emblem defaults to dragon");
-    check(EmblemChoice.fromId(42) == EmblemChoice.DRAGON, "invalid emblem defaults to dragon");
+    check(EmblemChoice.fromId(-1) == EmblemChoice.WHITE_OUTLINE, "unset emblem defaults to white outline");
+    check(EmblemChoice.fromId(42) == EmblemChoice.WHITE_OUTLINE, "invalid emblem defaults to white outline");
     check(EmblemChoice.fromId(0) == EmblemChoice.WOLF, "retains explicit grayscale wolf");
     check(EmblemChoice.fromId(1) == EmblemChoice.MINT_WOLF, "retains mint wolf");
     check(EmblemChoice.fromId(2) == EmblemChoice.CLASSIC, "retains classic equalizer");
     check(EmblemChoice.fromId(3) == EmblemChoice.DRAGON, "retains grayscale dragon");
     check(EmblemChoice.fromId(4) == EmblemChoice.MINT_DRAGON, "retains mint dragon");
+
+    check(EmblemChoice.fromId(5) == EmblemChoice.WHITE_OUTLINE, "retains outlined white dragon");
+    check(EmblemChoice.fromId(6) == EmblemChoice.MINT_OUTLINE, "retains outlined mint dragon");
+    check(EmblemChoice.WHITE_OUTLINE.launcher.endsWith(".MainActivity"),
+        "default launcher keeps its existing component name");
+    check(!EmblemChoice.DRAGON.launcher.equals(EmblemChoice.WHITE_OUTLINE.launcher),
+        "legacy black-and-white selection has its own alias");
 
     UpdateSpec stable = new UpdateSpec(23, "1.0.0", "fooyin-mobile-v1.0.0.apk",
         String.join("", Collections.nCopies(64, "a")), 1024);
