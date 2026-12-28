@@ -1,4 +1,4 @@
-# Fooyang — Android music player (1.0.6)
+# Fooyang — Android music player (1.0.7)
 
 The unofficial fooyin mobile companion.
 
@@ -48,6 +48,12 @@ and device equalizer are newly written against the Android platform SDK.
 - FooScript support is a limited display-only subset rather than the original
   parser/runtime. No automatic smart playlists or desktop plugins.
 - Device DSP, USB behavior, and codec support vary by device.
+
+## 1.0.7
+
+- The full Now Playing screen stays open when the phone rotates. Landscape puts
+  the cover next to the playback controls; rotating back restores the portrait
+  layout without restarting playback.
 
 ## 1.0.6
 
@@ -311,7 +317,7 @@ export ECJ_JAR=/path/to/ecj-3.39.0.jar
 ./build.sh
 ```
 
-The script creates build/fooyang-v1.0.6.apk. By default, it creates
+The script creates build/fooyang-v1.0.7.apk. By default, it creates
 a local development key if none exists. The signing key is intentionally
 excluded from this source archive. Keep a signing key private. Android will
 not install a later build with a different signing certificate as an update.

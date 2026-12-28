@@ -135,7 +135,8 @@ public final class FooyangActivity extends Activity {
     }
     sort = store.prefs.getString("sort", "Title");
     applyTheme();
-    showLibrary();
+    if (b != null && b.getBoolean("restoreNowPlaying")) showNow();
+    else showLibrary();
     requestAudio();
   }
 
@@ -511,6 +512,7 @@ public final class FooyangActivity extends Activity {
     super.onSaveInstanceState(state);
     state.putString("coverPickKey", coverPickKey);
     state.putString("pendingUpdate", pendingUpdate);
+    state.putBoolean("restoreNowPlaying", "now".equals(screen));
   }
 
   void base(String page) {
@@ -1589,38 +1591,67 @@ public final class FooyangActivity extends Activity {
   void showNow() {
     base("now");
     header("Now playing", true);
+    boolean landscape = getResources().getConfiguration().orientation
+        == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
     ScrollView scroll = new ScrollView(this);
     LinearLayout body = column();
     body.setGravity(Gravity.CENTER_HORIZONTAL);
     scroll.setFillViewport(true);
     scroll.addView(body);
-    weight(root, scroll);
-    int size = 160;
+    LinearLayout coverColumn = null;
+    FrameLayout coverFrame = null;
+    if (landscape) {
+      LinearLayout playerColumns = row();
+      playerColumns.setGravity(Gravity.TOP);
+      coverColumn = column();
+      coverColumn.setGravity(Gravity.CENTER_HORIZONTAL);
+      coverFrame = new FrameLayout(this);
+      weight(coverColumn, coverFrame);
+      playerColumns.addView(coverColumn, new LinearLayout.LayoutParams(0, -1, 1));
+      space(playerColumns, 16);
+      playerColumns.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1.7f));
+      weight(root, playerColumns);
+    } else {
+      weight(root, scroll);
+    }
     art = new ImageView(this);
     art.setScaleType(ImageView.ScaleType.CENTER_CROP);
     art.setBackground(round(panel, 20));
     art.setClipToOutline(true);
     art.setImageResource(emblemChoice().preview);
-    add(body, art, size, size);
     art.setContentDescription("Album artwork options");
     art.setOnClickListener(v -> coverMenu());
-    space(body, 6);
-    nowTitle = txt("Nothing playing", 22, fg);
+    if (landscape) {
+      ImageView cover = art;
+      coverFrame.addView(cover, new FrameLayout.LayoutParams(0, 0, Gravity.CENTER));
+      coverFrame.addOnLayoutChangeListener((v, left, top, right, bottom, ol, ot, or, ob) -> {
+        int size = FooyinLogic.landscapeCoverSize(right - left, bottom - top, dp(242));
+        FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) cover.getLayoutParams();
+        if (p.width != size || p.height != size) {
+          p.width = p.height = size;
+          cover.setLayoutParams(p);
+        }
+      });
+    } else {
+      add(body, art, 160, 160);
+      space(body, 6);
+    }
+    nowTitle = txt("Nothing playing", landscape ? 20 : 22, fg);
     nowTitle.setTypeface(null, Typeface.BOLD);
     nowTitle.setGravity(Gravity.CENTER);
-    nowTitle.setMaxLines(2);
+    nowTitle.setMaxLines(landscape ? 1 : 2);
     nowTitle.setEllipsize(TextUtils.TruncateAt.END);
     add(body, nowTitle, -1, -2);
     nowArtist = txt("Choose a track", 13, muted);
     nowArtist.setGravity(Gravity.CENTER);
-    nowArtist.setMaxLines(2);
+    nowArtist.setMaxLines(landscape ? 1 : 2);
     nowArtist.setEllipsize(TextUtils.TruncateAt.END);
     add(body, nowArtist, -1, -2);
     space(body, 2);
     seek = new SeekBar(this);
     seek.setProgressTintList(ColorStateList.valueOf(accent));
     seek.setThumbTintList(ColorStateList.valueOf(accent));
-    add(body, seek, -1, 42);
+    add(body, seek, -1, landscape ? 36 : 42);
     seek.setOnSeekBarChangeListener(
         new SeekBar.OnSeekBarChangeListener() {
           public void onProgressChanged(SeekBar bar, int value, boolean user) {
@@ -1660,7 +1691,7 @@ public final class FooyangActivity extends Activity {
     nowPlay.setTextSize(30);
     nowPlay.setBackground(round(accent, 36));
     nowPlay.setTextColor(bg);
-    add(controls, nowPlay, 64, 62);
+    add(controls, nowPlay, 64, landscape ? 54 : 62);
     space(controls, 10);
     TextView next = button("⏭", () -> {
       if (playback != null) {
@@ -1701,26 +1732,35 @@ public final class FooyangActivity extends Activity {
     }
     if (actions.getChildCount() > 0) add(body, actions, -1, -2);
     space(body, 4);
-    LinearLayout tools = row();
-    tools.setGravity(Gravity.CENTER);
-    add(tools, button("Artwork", this::coverMenu), -2, 48);
-    space(tools, 6);
-    add(tools, button("Edit shortcuts", this::shortcutDialog), -2, 48);
-    add(body, tools, -1, -2);
-    space(body, 2);
+    if (landscape) {
+      // The cover itself still opens Artwork. Keep both transport and seek
+      // above the optional controls on shorter landscape displays.
+      space(coverColumn, 4);
+      add(coverColumn, button("Edit shortcuts", this::shortcutDialog), -1, 44);
+    } else {
+      LinearLayout tools = row();
+      tools.setGravity(Gravity.CENTER);
+      add(tools, button("Artwork", this::coverMenu), -2, 48);
+      space(tools, 6);
+      add(tools, button("Edit shortcuts", this::shortcutDialog), -2, 48);
+      add(body, tools, -1, -2);
+      space(body, 2);
+    }
     lyricsText = txt("", 12, muted);
     lyricsText.setGravity(Gravity.CENTER);
     add(body, lyricsText, -1, -2);
-    ImageView cover = art;
-    View.OnLayoutChangeListener fit = (v, left, top, right, bottom, ol, ot, or, ob) ->
-        scroll.post(() -> {
-          if (cover == art) fitNowCover(scroll, body, cover);
-        });
-    scroll.addOnLayoutChangeListener(fit);
-    body.addOnLayoutChangeListener(fit);
-    nowTitle.addOnLayoutChangeListener(fit);
-    nowArtist.addOnLayoutChangeListener(fit);
-    lyricsText.addOnLayoutChangeListener(fit);
+    if (!landscape) {
+      ImageView cover = art;
+      View.OnLayoutChangeListener fit = (v, left, top, right, bottom, ol, ot, or, ob) ->
+          scroll.post(() -> {
+            if (cover == art) fitNowCover(scroll, body, cover);
+          });
+      scroll.addOnLayoutChangeListener(fit);
+      body.addOnLayoutChangeListener(fit);
+      nowTitle.addOnLayoutChangeListener(fit);
+      nowArtist.addOnLayoutChangeListener(fit);
+      lyricsText.addOnLayoutChangeListener(fit);
+    }
     updatePlayer();
   }
 

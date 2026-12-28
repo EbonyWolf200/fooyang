@@ -42,6 +42,15 @@ public final class LogicTest {
     check(!EmblemChoice.VIOLET_NOSTRILS.launcher.equals(EmblemChoice.VIOLET_DRAGON.launcher),
         "the two violet emblems have separate launcher aliases");
 
+    check(FooyinLogic.landscapeCoverSize(236, 184, 242) == 184,
+        "landscape art fits a short area without cropping");
+    check(FooyinLogic.landscapeCoverSize(142, 220, 242) == 142,
+        "landscape art fits a narrow area without cropping");
+    check(FooyinLogic.landscapeCoverSize(500, 480, 242) == 242,
+        "landscape art caps its size on large displays");
+    check(FooyinLogic.landscapeCoverSize(0, 220, 242) == 0,
+        "landscape art waits for layout measurement");
+
     UpdateSpec stable = new UpdateSpec(23, "1.0.0", "fooyin-mobile-v1.0.0.apk",
         String.join("", Collections.nCopies(64, "a")), 1024);
     check(UpdateSpec.newer(stable.versionCode, 22), "stable upgrade from 0.2.6 beta");

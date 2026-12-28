@@ -120,6 +120,10 @@ final class FooyinLogic {
       if (order.get(p) > removed) order.set(p, order.get(p) - 1);
   }
 
+  static int landscapeCoverSize(int width, int height, int max) {
+    return Math.max(0, Math.min(max, Math.min(width, height)));
+  }
+
   static int coverFit(int viewport, int controls, int width, int minimum, int maximum) {
     return Math.min(width, Math.min(maximum, Math.max(minimum, viewport - controls)));
   }
