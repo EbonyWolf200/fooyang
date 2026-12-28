@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.fooyin.mobile.unofficial" android:versionCode="28" android:versionName="1.0.5">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.fooyin.mobile.unofficial" android:versionCode="29" android:versionName="1.0.6">
   <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
   <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
   <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
@@ -31,6 +31,12 @@
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity-alias>
     <activity-alias android:name="org.fooyin.mobile.MintOutlineLauncher" android:targetActivity="org.fooyin.mobile.FooyangActivity" android:label="@string/app_name" android:icon="@mipmap/ic_launcher_dragon_outline_mint" android:enabled="false" android:exported="true">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity-alias>
+    <activity-alias android:name="org.fooyin.mobile.VioletDragonLauncher" android:targetActivity="org.fooyin.mobile.FooyangActivity" android:label="@string/app_name" android:icon="@mipmap/ic_launcher_dragon_violet" android:enabled="false" android:exported="true">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity-alias>
+    <activity-alias android:name="org.fooyin.mobile.VioletNostrilsLauncher" android:targetActivity="org.fooyin.mobile.FooyangActivity" android:label="@string/app_name" android:icon="@mipmap/ic_launcher_dragon_violet_nostrils" android:enabled="false" android:exported="true">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity-alias>
     <provider android:name="org.fooyin.mobile.UpdateFiles" android:authorities="org.fooyin.mobile.unofficial.updates" android:exported="false" android:grantUriPermissions="true"/>

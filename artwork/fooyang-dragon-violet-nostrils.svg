@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254" width="1254" height="1254">
+  <defs><radialGradient id="g0" gradientUnits="userSpaceOnUse" cx="481" cy="672" r="90"><stop stop-color="#A14DFC"/><stop offset=".5" stop-color="#7524EC"/><stop offset="1" stop-color="#560BC4"/></radialGradient><radialGradient id="g1" gradientUnits="userSpaceOnUse" cx="773" cy="672" r="90"><stop stop-color="#A14DFC"/><stop offset=".5" stop-color="#7524EC"/><stop offset="1" stop-color="#560BC4"/></radialGradient></defs>
+  <path fill="#000" stroke="#000" stroke-width="16" stroke-linejoin="miter" stroke-miterlimit="2" d="M387,220 Q325,283 283,353 L379,411 Q318,493 318,545 L208,733 L337,770 L291,857 L403,880 L536,1022 Q550,1039 575,1039 L679,1039 Q704,1039 718,1022 L851,880 L963,857 L917,770 L1046,733 L936,545 Q936,493 875,411 L971,353 Q929,283 867,220 Q898,267 919,325 L807,366 Q797,370 797,383 L791,432 Q627,323 463,432 L457,383 Q457,370 447,366 L335,325 Q356,267 387,220 Z"/>
+  <path fill="url(#g0)" d="M400,622 L530,662 L554,725 Q455,705 400,622 Z"/>
+  <path fill="url(#g1)" d="M854,622 L724,662 L700,725 Q799,705 854,622 Z"/>
+  <path fill="#38323F" d="M565,836 L591,857 L602,893 L593,892 L557,857 Z M689,836 L663,857 L652,893 L661,892 L697,857 Z"/>
+</svg>

@@ -36,6 +36,12 @@ public final class LogicTest {
     check(!EmblemChoice.DRAGON.launcher.equals(EmblemChoice.WHITE_OUTLINE.launcher),
         "legacy black-and-white selection has its own alias");
 
+    check(EmblemChoice.fromId(7) == EmblemChoice.VIOLET_DRAGON, "retains black dragon with violet eyes");
+
+    check(EmblemChoice.fromId(8) == EmblemChoice.VIOLET_NOSTRILS, "retains violet dragon with visible nostrils");
+    check(!EmblemChoice.VIOLET_NOSTRILS.launcher.equals(EmblemChoice.VIOLET_DRAGON.launcher),
+        "the two violet emblems have separate launcher aliases");
+
     UpdateSpec stable = new UpdateSpec(23, "1.0.0", "fooyin-mobile-v1.0.0.apk",
         String.join("", Collections.nCopies(64, "a")), 1024);
     check(UpdateSpec.newer(stable.versionCode, 22), "stable upgrade from 0.2.6 beta");
