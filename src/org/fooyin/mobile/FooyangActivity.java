@@ -2515,7 +2515,7 @@ public final class FooyangActivity extends Activity {
     add(c, randomHelp, -1, -2);
     setting(c, "ReplayGain", store.prefs.getString("rg_mode", "Off"), this::gainDialog);
     setting(c, "Scan ReplayGain", "Measure tracks or the music library", this::scanChoices);
-    setting(c, "ReplayGain speed test", "Compare one track at a time with two, without saving gain",
+    setting(c, "ReplayGain speed test", "Compare up to four tracks at a time without saving gain",
         this::gainBenchmarkChoices);
     setting(c, "Now Playing shortcuts", "Choose and reorder four buttons", this::shortcutDialog);
     setting(
@@ -2891,21 +2891,30 @@ public final class FooyangActivity extends Activity {
       toast("Pause playback and let active scans finish before testing");
       return;
     }
-    List<Track> batch = GainBenchmark.batch(library);
-    if (batch.isEmpty()) {
-      toast("The test needs four library tracks between one and six minutes long");
-      return;
-    }
     dialogBuilder().setTitle("ReplayGain speed test")
-        .setMessage("Measure four tracks twice and compare one scanner with two. "
-            + "This doesn’t write tags, save results, or change the normal scanner. "
-            + "Keep Fooyang open and playback paused during the test.")
-        .setPositiveButton("True peak", (d, w) -> runGainBenchmark(batch, true))
-        .setNeutralButton("Sample peak", (d, w) -> runGainBenchmark(batch, false))
+        .setItems(new String[]{"Quick test: 1 vs. 2 workers", "Compare 2, 3 and 4 workers"},
+            (d, choice) -> gainBenchmarkMode(choice == 1))
         .setNegativeButton("Cancel", null).show();
   }
 
-  private void runGainBenchmark(List<Track> batch, boolean truePeak) {
+  private void gainBenchmarkMode(boolean extended) {
+    int count = extended ? 12 : 4;
+    List<Track> batch = GainBenchmark.batch(library, count);
+    if (batch.isEmpty()) {
+      toast("The test needs " + count + " library tracks between one and six minutes long");
+      return;
+    }
+    dialogBuilder().setTitle(extended ? "Compare 2, 3 and 4 workers" : "Quick speed test")
+        .setMessage((extended ? "Measure the same 12 tracks at each worker count. "
+            : "Measure four tracks twice and compare one worker with two. ")
+            + "This doesn’t write tags, save results, or change normal scans. "
+            + "Keep Fooyang open and playback paused.")
+        .setPositiveButton("True peak", (d, w) -> runGainBenchmark(batch, true, extended))
+        .setNeutralButton("Sample peak", (d, w) -> runGainBenchmark(batch, false, extended))
+        .setNegativeButton("Cancel", null).show();
+  }
+
+  private void runGainBenchmark(List<Track> batch, boolean truePeak, boolean extended) {
     if (!canBenchmarkGain() || gainBenchmark != null) {
       toast("Pause playback and let active scans finish before testing");
       return;
@@ -2915,7 +2924,8 @@ public final class FooyangActivity extends Activity {
     TextView label = txt("Starting…", 14, fg);
     add(content, label, -1, -2);
     ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-    bar.setMax(8);
+    int total = extended ? 36 : 8;
+    bar.setMax(total);
     add(content, bar, -1, 24);
     AlertDialog dialog = dialogBuilder()
         .setTitle(truePeak ? "True-peak speed test" : "Sample-peak speed test")
@@ -2925,8 +2935,9 @@ public final class FooyangActivity extends Activity {
     dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     java.util.concurrent.atomic.AtomicInteger progress = new java.util.concurrent.atomic.AtomicInteger();
     Context context = getApplicationContext();
-    FutureTask<GainBenchmark.Result> result =
-        new FutureTask<>(() -> GainBenchmark.run(context, batch, truePeak, progress));
+    FutureTask<String> result =
+        new FutureTask<>(() -> GainBenchmark.run(context, batch, truePeak, progress, extended));
+    PowerManager power = getSystemService(PowerManager.class);
     Thread coordinator = new Thread(result, "ReplayGain speed test coordinator");
     long started = SystemClock.elapsedRealtime();
     Runnable poll = new Runnable() {
@@ -2940,16 +2951,19 @@ public final class FooyangActivity extends Activity {
         if (!dialog.isShowing()) return;
         bar.setProgress(progress.get());
         if (result.isDone()) {
-          try { finish(result.get().report()); }
+          try { finish(result.get()); }
           catch (Exception failure) { finish("Couldn’t complete the speed test."); }
         } else if (!canBenchmarkGain()) {
           result.cancel(true);
           finish("Test stopped because playback or another scan started.");
-        } else if (SystemClock.elapsedRealtime() - started >= 300000) {
+        } else if (power != null && power.getCurrentThermalStatus() >= PowerManager.THERMAL_STATUS_SEVERE) {
           result.cancel(true);
-          finish("Test stopped after five minutes. No scan results were changed.");
+          finish("Test stopped because Android reported high temperature. No scan results were changed.");
+        } else if (SystemClock.elapsedRealtime() - started >= (extended ? 480000 : 300000)) {
+          result.cancel(true);
+          finish("Test reached its time limit. No scan results were changed.");
         } else {
-          label.setText(progress.get() + " of 8 measurements complete");
+          label.setText(progress.get() + " of " + total + " measurements complete");
           handler.postDelayed(this, 250);
         }
       }

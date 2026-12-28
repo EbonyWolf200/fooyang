@@ -30,16 +30,18 @@ final class GainBenchmark {
     }
   }
 
-  static List<Track> batch(List<Track> library) {
+  static List<Track> batch(List<Track> library) { return batch(library, 4); }
+
+  static List<Track> batch(List<Track> library, int count) {
     ArrayList<Track> candidates = new ArrayList<>();
     HashSet<String> seen = new HashSet<>();
     for (Track t : library)
       if (t.duration >= 60000 && t.duration <= 360000 && seen.add(t.uri))
         candidates.add(t);
-    if (candidates.size() < 4) return Collections.emptyList();
+    if (candidates.size() < count) return Collections.emptyList();
     candidates.sort((a, b) -> a.uri.compareTo(b.uri));
     Collections.shuffle(candidates, new Random(4520));
-    return new ArrayList<>(candidates.subList(0, 4));
+    return new ArrayList<>(candidates.subList(0, count));
   }
 
   static final class Result {
@@ -67,16 +69,96 @@ final class GainBenchmark {
     }
   }
 
-  static Result run(Context context, List<Track> batch, boolean truePeak, AtomicInteger progress)
-      throws InterruptedException {
+  private static Measure androidMeasure(Context context, boolean truePeak) {
     GainScanner scanner = new GainScanner(context);
-    return compare(batch, track -> {
+    return track -> {
       long start = System.nanoTime();
       GainScanner.Profile profile = new GainScanner.Profile();
       GainScanner.Reading reading = scanner.read(track, truePeak, profile);
       return new Timing(reading, System.nanoTime() - start, profile.pcmNanos);
-    }, progress, () -> android.os.Process.setThreadPriority(
-        android.os.Process.THREAD_PRIORITY_BACKGROUND));
+    };
+  }
+
+  private static void backgroundPriority() {
+    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+  }
+
+  static String run(Context context, List<Track> batch, boolean truePeak, AtomicInteger progress,
+      boolean extended) throws InterruptedException {
+    Measure measure = androidMeasure(context, truePeak);
+    return extended
+        ? sweep(batch, measure, progress, GainBenchmark::backgroundPriority).report()
+        : compare(batch, measure, progress, GainBenchmark::backgroundPriority).report();
+  }
+
+  static final class Sweep {
+    final long[] elapsed;
+    final int matching, unreadable, different;
+    Sweep(long[] elapsed, int matching, int unreadable, int different) {
+      this.elapsed = elapsed;
+      this.matching = matching;
+      this.unreadable = unreadable;
+      this.different = different;
+    }
+
+    String report() {
+      return String.format(Locale.getDefault(),
+          "Two at a time: %.1f s\nThree at a time: %.1f s\nFour at a time: %.1f s\n\n"
+              + "Gain and peak across all runs: %d matched, %d unreadable, %d differed.",
+          elapsed[0]/1e9, elapsed[1]/1e9, elapsed[2]/1e9, matching, unreadable, different)
+          + (unreadable + different > 0 ? "\nSome readings failed or differed. Don’t use these times to pick a worker count." : "");
+    }
+  }
+
+  static Sweep sweep(List<Track> batch, Measure worker, AtomicInteger progress,
+      Runnable initThread) throws InterruptedException {
+    if (batch.size() != 12) throw new IllegalArgumentException("Expected twelve tracks");
+    ExecutorService pool = Executors.newFixedThreadPool(4, task ->
+        new Thread(() -> { initThread.run(); task.run(); }, "ReplayGain worker test"));
+    long[] elapsed = new long[3];
+    Timing[][] readings = new Timing[3][batch.size()];
+    try {
+      java.util.concurrent.CountDownLatch warm = new java.util.concurrent.CountDownLatch(4);
+      for (int i = 0; i < 4; i++) pool.submit(() -> { warm.countDown(); return null; });
+      if (!warm.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        throw new IllegalStateException("Speed test workers did not start");
+      // Read the same files in each pass. Twelve is divisible by 2, 3 and 4,
+      // so every setting has enough tracks to use all its workers.
+      for (int concurrency : new int[]{2, 3, 4}) {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        Timing[] pass = readings[concurrency - 2];
+        AtomicInteger next = new AtomicInteger();
+        List<Future<Void>> jobs = new ArrayList<>();
+        long start = System.nanoTime();
+        for (int i = 0; i < concurrency; i++) {
+          jobs.add(pool.submit(() -> {
+            for (int j; (j = next.getAndIncrement()) < batch.size();) {
+              if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+              pass[j] = readOne(worker, batch.get(j), progress);
+            }
+            return null;
+          }));
+        }
+        for (Future<Void> job : jobs) await(job);
+        elapsed[concurrency - 2] = System.nanoTime() - start;
+      }
+      int matching = 0, unreadable = 0, different = 0;
+      for (int i = 0; i < batch.size(); i++) {
+        GainScanner.Reading two = readings[0][i].reading, three = readings[1][i].reading,
+            four = readings[2][i].reading;
+        if (two == null || three == null || four == null) unreadable++;
+        else if (same(two, three) && same(two, four)) matching++;
+        else different++;
+      }
+      return new Sweep(elapsed, matching, unreadable, different);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static boolean same(GainScanner.Reading a, GainScanner.Reading b) {
+    return Double.doubleToLongBits(a.gain) == Double.doubleToLongBits(b.gain)
+        && Double.doubleToLongBits(a.peak) == Double.doubleToLongBits(b.peak);
   }
 
   static Result compare(List<Track> batch, Measure worker, AtomicInteger progress,
@@ -115,8 +197,7 @@ final class GainBenchmark {
           other += Math.max(0, s[i].total - s[i].pcm);
           GainScanner.Reading one = s[i].reading, two = d[i].reading;
           if (one == null || two == null) unreadable++;
-          else if (Double.doubleToLongBits(one.gain) == Double.doubleToLongBits(two.gain)
-              && Double.doubleToLongBits(one.peak) == Double.doubleToLongBits(two.peak)) matching++;
+          else if (same(one, two)) matching++;
           else different++;
         }
       }
@@ -142,7 +223,7 @@ final class GainBenchmark {
     }
   }
 
-  private static Timing await(Future<Timing> task) throws InterruptedException {
+  private static <T> T await(Future<T> task) throws InterruptedException {
     try {
       return task.get();
     } catch (ExecutionException failure) {

@@ -160,10 +160,55 @@ public final class ScanTest {
       throw new AssertionError("Speed test cancellation must stop workers without recording progress");
   }
 
+  private static void workerSweep() throws Exception {
+    List<Track> library = new ArrayList<>();
+    for (int i = 0; i < 12; i++)
+      library.add(new Track("test:" + i, null, null, null, null, null, null, null,
+          null, 100000, 0, 0, 0));
+    List<Track> batch = GainBenchmark.batch(library, 12);
+    if (batch.size() != 12 || !batch.equals(GainBenchmark.batch(library, 12))
+        || !GainBenchmark.batch(library, 13).isEmpty())
+      throw new AssertionError("The extended test needs a deterministic 12-track batch");
+    CountDownLatch[] gates = {new CountDownLatch(2), new CountDownLatch(3), new CountDownLatch(4)};
+    AtomicInteger[] active = {new AtomicInteger(), new AtomicInteger(), new AtomicInteger()};
+    AtomicInteger[] max = {new AtomicInteger(), new AtomicInteger(), new AtomicInteger()};
+    AtomicInteger calls = new AtomicInteger(), done = new AtomicInteger();
+    GainBenchmark.Sweep result = GainBenchmark.sweep(batch, track -> {
+      int n = calls.getAndIncrement(), stage = n / 12;
+      int now = active[stage].incrementAndGet();
+      max[stage].accumulateAndGet(now, Math::max);
+      try {
+        if (n % 12 < stage + 2) {
+          gates[stage].countDown();
+          if (!gates[stage].await(2, TimeUnit.SECONDS)) throw new IllegalStateException("No overlap");
+        }
+        return new GainBenchmark.Timing(new GainScanner.Reading(-2, .52), 100, 65);
+      } finally {
+        active[stage].decrementAndGet();
+      }
+    }, done, () -> {});
+    if (done.get() != 36 || result.matching != 12 || result.unreadable != 0
+        || result.different != 0)
+      throw new AssertionError("Every track must be read and compared in all worker passes");
+    for (int i = 0; i < 3; i++)
+      if (max[i].get() != i + 2 || result.elapsed[i] <= 0)
+        throw new AssertionError("Wrong concurrent worker cap");
+    calls.set(0);
+    GainBenchmark.Sweep mismatch = GainBenchmark.sweep(batch, track -> {
+      int pass = calls.getAndIncrement() / 12;
+      if (pass == 1 && track == batch.get(0)) return new GainBenchmark.Timing(null, 100, 0);
+      return new GainBenchmark.Timing(new GainScanner.Reading(-2,
+          pass == 2 && track == batch.get(1) ? .53 : .52), 100, 65);
+    }, new AtomicInteger(), () -> {});
+    if (mismatch.matching != 10 || mismatch.unreadable != 1 || mismatch.different != 1)
+      throw new AssertionError("Do not disguise unreadable or mismatched results");
+  }
+
   public static void main(String[] args) throws Exception {
     peaks();
     pcm();
     speedComparison();
+    workerSweep();
     System.out.println("ReplayGain scanner parity tests passed");
     if (args.length > 0 && "--benchmark".equals(args[0])) benchmark();
   }
