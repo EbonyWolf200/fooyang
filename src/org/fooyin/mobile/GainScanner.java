@@ -78,28 +78,7 @@ final class GainScanner {
 
   int scan(Track t, FooyinLogic.Gain embedded, boolean truePeak) {
     if (!needsScan(t, embedded, truePeak)) return EXISTING;
-    return measure(t, truePeak);
-  }
-
-  int scanLibraryTrack(Track t, boolean truePeak) {
-    if (measured(t, truePeak)) return EXISTING;
-    // True-peak scanning does not need to parse tags: playback resolves
-    // embedded gain separately. Sample mode still skips already-tagged tracks.
-    if (!truePeak && TagReader.read(context, t).trackGain != null) return EXISTING;
-    return measure(t, truePeak);
-  }
-
-  private int measure(Track t, boolean truePeak) {
-    try {
-      Reading reading = read(t, truePeak, null);
-      if (reading == null) return UNAVAILABLE;
-      cache(truePeak).edit().putString(key(t), reading.gain + "," + reading.peak).apply();
-      return SCANNED;
-    } catch (CancellationException e) {
-      throw e;
-    } catch (Exception e) {
-      return UNAVAILABLE;
-    }
+    return save(t, truePeak, read(t, truePeak));
   }
 
   static final class Reading {
@@ -110,31 +89,36 @@ final class GainScanner {
     }
   }
 
-  static final class Profile {
-    long pcmNanos;
+  static final Reading SKIP = new Reading(0, 0);
+
+  Reading readLibraryTrack(Track t, boolean truePeak) {
+    if (measured(t, truePeak)) return SKIP;
+    // True-peak scanning need not parse tags. Playback still prefers embedded gain.
+    if (!truePeak && TagReader.read(context, t).trackGain != null) return SKIP;
+    return read(t, truePeak);
   }
 
-  // Shared with the read-only speed test. Only measure() above writes results.
-  Reading read(Track t, boolean truePeak, Profile profile) throws IOException {
-    LoudnessMeter meter = decode(t, truePeak, profile);
+  int save(Track t, boolean truePeak, Reading reading) {
     if (Thread.currentThread().isInterrupted()) throw new CancellationException();
-    if (meter == null) return null;
-    long start = profile == null ? 0 : System.nanoTime();
-    double lufs = meter.lufs();
-    if (!Double.isFinite(lufs)) return null;
-    double peak = meter.measuredPeak();
-    if (profile != null) profile.pcmNanos += System.nanoTime() - start;
-    return new Reading(-18 - lufs, peak);
+    if (reading == SKIP || measured(t, truePeak)) return EXISTING;
+    if (reading == null) return UNAVAILABLE;
+    cache(truePeak).edit().putString(key(t), reading.gain + "," + reading.peak).apply();
+    return SCANNED;
   }
 
-  private static void readPcm(Pcm pcm, ByteBuffer buffer, Profile profile) {
-    if (profile == null) {
-      pcm.read(buffer);
-      return;
+  private Reading read(Track t, boolean truePeak) {
+    try {
+      LoudnessMeter meter = decode(t, truePeak);
+      if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+      if (meter == null) return null;
+      double lufs = meter.lufs();
+      if (!Double.isFinite(lufs)) return null;
+      return new Reading(-18 - lufs, meter.measuredPeak());
+    } catch (CancellationException e) {
+      throw e;
+    } catch (Exception e) {
+      return null;
     }
-    long start = System.nanoTime();
-    pcm.read(buffer);
-    profile.pcmNanos += System.nanoTime() - start;
   }
 
   static final class Pcm {
@@ -195,7 +179,7 @@ final class GainScanner {
     }
   }
 
-  private LoudnessMeter decode(Track t, boolean truePeak, Profile profile) throws IOException {
+  private LoudnessMeter decode(Track t, boolean truePeak) throws IOException {
     MediaExtractor in = new MediaExtractor();
     MediaCodec codec = null;
     try {
@@ -222,7 +206,7 @@ final class GainScanner {
           int count = in.readSampleData(buffer, 0);
           if (count < 0) return pcm.meter;
           buffer.position(0).limit(count);
-          readPcm(pcm, buffer, profile);
+          pcm.read(buffer);
           in.advance();
         }
         throw new CancellationException();
@@ -263,7 +247,7 @@ final class GainScanner {
             ByteBuffer output = codec.getOutputBuffer(slot);
             if (output == null) return null;
             output.position(info.offset).limit(info.offset + info.size);
-            readPcm(pcm, output, profile);
+            pcm.read(output);
           }
           codec.releaseOutputBuffer(slot, false);
           if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0)

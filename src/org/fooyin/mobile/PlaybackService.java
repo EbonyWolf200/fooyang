@@ -13,6 +13,15 @@ import java.util.concurrent.*;
 public final class PlaybackService extends Service {
   static final String ACTION = "org.fooyin.mobile.PLAYBACK";
   private final IBinder binder = new LocalBinder();
+  private static PlaybackService gainScanOwner; // Main-thread only.
+  static volatile boolean scanPlaybackBusy;
+
+  static void libraryGainScanChanged() {
+    if (gainScanOwner != null) {
+      try { gainScanOwner.refreshAutoScan(); }
+      catch (RuntimeException ignored) { /* Don't let an optional scan disrupt playback. */ }
+    }
+  }
 
   class LocalBinder extends Binder {
     PlaybackService get() {
@@ -126,6 +135,7 @@ public final class PlaybackService extends Service {
     store = new LibraryStore(this);
     scanner = new GainScanner(this);
     scanner.watch(scanSaved);
+    gainScanOwner = this;
     queue = store.readTracks("queue");
     index = store.prefs.getInt("queue_index", -1);
     if (index < 0 || index >= queue.size()) index = queue.isEmpty() ? -1 : 0;
@@ -554,6 +564,7 @@ public final class PlaybackService extends Service {
       changed();
       return;
     }
+    scanPlaybackBusy = true;
     try {
       player.start();
       refreshAutoScan();
@@ -596,6 +607,7 @@ public final class PlaybackService extends Service {
     stopForeground(STOP_FOREGROUND_REMOVE);
     started = false;
     stopSelf();
+    scanPlaybackBusy = false;
     updateSession();
     broadcast();
   }
@@ -634,6 +646,7 @@ public final class PlaybackService extends Service {
       return;
     }
     loading = true;
+    scanPlaybackBusy = true;
     prepared = false;
     MediaPlayer mp = new MediaPlayer();
     player = mp;
@@ -901,7 +914,7 @@ public final class PlaybackService extends Service {
 
   void refreshAutoScan() {
     Track t = current();
-    if (!store.prefs.getBoolean("rg_auto", false) || t == null) {
+    if (GainScanService.active() || !store.prefs.getBoolean("rg_auto", false) || t == null) {
       cancelAutoScan();
       return;
     }
@@ -1222,6 +1235,7 @@ public final class PlaybackService extends Service {
   }
 
   private void changed() {
+    scanPlaybackBusy = loading || reportsPlaying();
     updateSession();
     if (started && current() != null)
       try {
@@ -1234,6 +1248,10 @@ public final class PlaybackService extends Service {
   @Override
   public void onDestroy() {
     destroyed = true;
+    if (gainScanOwner == this) {
+      gainScanOwner = null;
+      scanPlaybackBusy = false;
+    }
     scanner.unwatch(scanSaved);
     if (artworkTask != null) artworkTask.cancel(true);
     artworkWorker.shutdownNow();

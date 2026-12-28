@@ -15,6 +15,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.concurrent.CancellationException;
 
 public final class GainScanService extends Service {
@@ -24,12 +26,12 @@ public final class GainScanService extends Service {
   private static final int NOTICE = 46;
   private static final int PENDING_FLAGS = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
 
-  // Job ownership is on the main thread. Only the worker writes progress.
+  // Only the coordinator accepts completed measurements and updates progress.
   static final class Job {
     final int id;
     final int total;
     final boolean truePeak;
-    volatile int done, scanned, existing, failed;
+    volatile int done, scanned, existing, failed, workers = 1;
     volatile String track = "", outcome = "";
 
     Job(int id, int total, boolean truePeak) {
@@ -52,18 +54,29 @@ public final class GainScanService extends Service {
   private Job job;
   private Thread worker;
   private PowerManager.WakeLock wake;
+  private PowerManager power;
+  private volatile boolean warm;
+  private final PowerManager.OnThermalStatusChangedListener heat =
+      status -> warm = status >= PowerManager.THERMAL_STATUS_MODERATE;
   private final Handler handler = new Handler(Looper.getMainLooper());
 
   static Job latest() { return latest; }
 
+  static boolean active() { return latest != null && latest.running(); }
+
   static Job begin(Context context, List<Track> tracks) {
     if (latest != null && latest.running()) return latest;
     if (tracks.isEmpty()) return null;
-    latest = new Job(++nextId, tracks.size(), new GainScanner(context).truePeaks());
+    GainScanner scanner = new GainScanner(context);
+    List<Track> unique = new ArrayList<>();
+    HashSet<String> seen = new HashSet<>();
+    for (Track track : tracks) if (seen.add(scanner.key(track))) unique.add(track);
+    latest = new Job(++nextId, unique.size(), scanner.truePeaks());
     // Hand off in-process, not via an Intent sized by the music library.
-    pending = tracks;
+    pending = unique;
     try {
       context.startForegroundService(new Intent(context, GainScanService.class));
+      PlaybackService.libraryGainScanChanged();
       return latest;
     } catch (RuntimeException failure) {
       pending = null;
@@ -111,6 +124,15 @@ public final class GainScanService extends Service {
       stopSelf();
       return START_NOT_STICKY;
     }
+    power = getSystemService(PowerManager.class);
+    if (power != null) {
+      try {
+        heat.onThermalStatusChanged(power.getCurrentThermalStatus());
+        power.addThermalStatusListener(getMainExecutor(), heat);
+      } catch (RuntimeException unavailable) {
+        warm = true; // Conservative on devices where thermal status can't be monitored.
+      }
+    } else warm = true;
     Job target = job;
     worker = new Thread(() -> measure(target, tracks), "ReplayGain library scan");
     worker.start();
@@ -118,35 +140,47 @@ public final class GainScanService extends Service {
   }
 
   private void measure(Job target, List<Track> tracks) {
-    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+    backgroundPriority();
     GainScanner scanner = new GainScanner(this);
-    long lastNotice = 0;
+    int idleWorkers = Math.min(3, Runtime.getRuntime().availableProcessors());
+    long[] lastNotice = {0};
     String outcome = "ReplayGain scan complete";
     try {
-      for (Track track : tracks) {
-        if (Thread.currentThread().isInterrupted()) throw new CancellationException();
-        target.track = track.title;
-        int result = scanner.scanLibraryTrack(track, target.truePeak);
-        if (result == GainScanner.SCANNED) target.scanned++;
-        else if (result == GainScanner.EXISTING) target.existing++;
-        else target.failed++;
-        target.done++;
-        long now = SystemClock.elapsedRealtime();
-        if (now - lastNotice > 900) {
-          lastNotice = now;
-          handler.post(() -> {
-            if (job == target && target.running())
-              getSystemService(NotificationManager.class).notify(NOTICE, notification(target, false));
-          });
-        }
-      }
-    } catch (CancellationException ignored) {
+      GainScanQueue.run(tracks, () -> {
+        target.workers = warm || PlaybackService.scanPlaybackBusy ? 1 : idleWorkers;
+        return target.workers;
+      }, track -> scanner.readLibraryTrack(track, target.truePeak), track -> target.track = track.title,
+          (track, reading) -> {
+            synchronized (target) {
+              if (!target.running()) throw new CancellationException();
+              int result = scanner.save(track, target.truePeak, reading);
+              if (result == GainScanner.SCANNED) target.scanned++;
+              else if (result == GainScanner.EXISTING) target.existing++;
+              else target.failed++;
+              target.done++;
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastNotice[0] > 900) {
+              lastNotice[0] = now;
+              handler.post(() -> {
+                if (job == target && target.running())
+                  getSystemService(NotificationManager.class).notify(NOTICE, notification(target, false));
+              });
+            }
+          }, GainScanService::backgroundPriority);
+    } catch (CancellationException | InterruptedException ignored) {
       return;
     } catch (RuntimeException failure) {
       outcome = "ReplayGain scan interrupted";
     }
     String result = outcome;
     handler.post(() -> { if (job == target && target.running()) finish(result); });
+  }
+
+  private static void backgroundPriority() {
+    try {
+      android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+    } catch (RuntimeException ignored) {}
   }
 
   private Notification notification(Job target, boolean ended) {
@@ -169,8 +203,11 @@ public final class GainScanService extends Service {
   }
 
   private void finish(String outcome) {
-    if (worker != null) worker.interrupt();
-    job.outcome = outcome;
+    synchronized (job) {
+      job.outcome = outcome;
+      if (worker != null) worker.interrupt();
+    }
+    PlaybackService.libraryGainScanChanged();
     stopForeground(STOP_FOREGROUND_REMOVE);
     if (!"ReplayGain scan stopped".equals(outcome))
       getSystemService(NotificationManager.class).notify(NOTICE, notification(job, true));
@@ -189,8 +226,19 @@ public final class GainScanService extends Service {
   }
 
   @Override public void onDestroy() {
-    if (job != null && job.running()) job.outcome = "ReplayGain scan interrupted";
-    if (worker != null) worker.interrupt();
+    if (job != null) {
+      boolean interrupted;
+      synchronized (job) {
+        interrupted = job.running();
+        if (interrupted) job.outcome = "ReplayGain scan interrupted";
+        if (worker != null) worker.interrupt();
+      }
+      if (interrupted) PlaybackService.libraryGainScanChanged();
+    }
+    if (power != null) {
+      try { power.removeThermalStatusListener(heat); }
+      catch (RuntimeException ignored) {}
+    }
     handler.removeCallbacksAndMessages(null);
     releaseWake();
     super.onDestroy();
