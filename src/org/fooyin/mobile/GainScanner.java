@@ -91,19 +91,50 @@ final class GainScanner {
 
   private int measure(Track t, boolean truePeak) {
     try {
-      LoudnessMeter meter = decode(t, truePeak);
-      if (Thread.currentThread().isInterrupted()) throw new CancellationException();
-      if (meter == null) return UNAVAILABLE;
-      double lufs = meter.lufs();
-      if (!Double.isFinite(lufs)) return UNAVAILABLE;
-      double peak = meter.measuredPeak();
-      cache(truePeak).edit().putString(key(t), (-18 - lufs) + "," + peak).apply();
+      Reading reading = read(t, truePeak, null);
+      if (reading == null) return UNAVAILABLE;
+      cache(truePeak).edit().putString(key(t), reading.gain + "," + reading.peak).apply();
       return SCANNED;
     } catch (CancellationException e) {
       throw e;
     } catch (Exception e) {
       return UNAVAILABLE;
     }
+  }
+
+  static final class Reading {
+    final double gain, peak;
+    Reading(double gain, double peak) {
+      this.gain = gain;
+      this.peak = peak;
+    }
+  }
+
+  static final class Profile {
+    long pcmNanos;
+  }
+
+  // Shared with the read-only speed test. Only measure() above writes results.
+  Reading read(Track t, boolean truePeak, Profile profile) throws IOException {
+    LoudnessMeter meter = decode(t, truePeak, profile);
+    if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+    if (meter == null) return null;
+    long start = profile == null ? 0 : System.nanoTime();
+    double lufs = meter.lufs();
+    if (!Double.isFinite(lufs)) return null;
+    double peak = meter.measuredPeak();
+    if (profile != null) profile.pcmNanos += System.nanoTime() - start;
+    return new Reading(-18 - lufs, peak);
+  }
+
+  private static void readPcm(Pcm pcm, ByteBuffer buffer, Profile profile) {
+    if (profile == null) {
+      pcm.read(buffer);
+      return;
+    }
+    long start = System.nanoTime();
+    pcm.read(buffer);
+    profile.pcmNanos += System.nanoTime() - start;
   }
 
   static final class Pcm {
@@ -164,7 +195,7 @@ final class GainScanner {
     }
   }
 
-  private LoudnessMeter decode(Track t, boolean truePeak) throws IOException {
+  private LoudnessMeter decode(Track t, boolean truePeak, Profile profile) throws IOException {
     MediaExtractor in = new MediaExtractor();
     MediaCodec codec = null;
     try {
@@ -191,7 +222,7 @@ final class GainScanner {
           int count = in.readSampleData(buffer, 0);
           if (count < 0) return pcm.meter;
           buffer.position(0).limit(count);
-          pcm.read(buffer);
+          readPcm(pcm, buffer, profile);
           in.advance();
         }
         throw new CancellationException();
@@ -232,7 +263,7 @@ final class GainScanner {
             ByteBuffer output = codec.getOutputBuffer(slot);
             if (output == null) return null;
             output.position(info.offset).limit(info.offset + info.size);
-            pcm.read(output);
+            readPcm(pcm, output, profile);
           }
           codec.releaseOutputBuffer(slot, false);
           if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0)

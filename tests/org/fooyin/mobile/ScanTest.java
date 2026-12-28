@@ -3,7 +3,12 @@ package org.fooyin.mobile;
 import android.media.AudioFormat;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class ScanTest {
   private static void exact(double a, double b, String context) {
@@ -102,9 +107,63 @@ public final class ScanTest {
     }
   }
 
-  public static void main(String[] args) {
+  private static void speedComparison() throws Exception {
+    List<Track> library = new ArrayList<>();
+    for (int i = 0; i < 6; i++)
+      library.add(new Track("test:" + i, null, null, null, null, null, null, null,
+          null, i < 4 ? 120000 : 400000, 0, 0, 0));
+    library.add(library.get(0));
+    List<Track> batch = GainBenchmark.batch(library);
+    if (batch.size() != 4 || !batch.equals(GainBenchmark.batch(library)))
+      throw new AssertionError("Speed test must select a repeatable unique batch");
+    CountDownLatch pair = new CountDownLatch(2);
+    AtomicInteger calls = new AtomicInteger(), done = new AtomicInteger();
+    GainBenchmark.Result result = GainBenchmark.compare(batch, track -> {
+      int n = calls.getAndIncrement();
+      if (n == 2 || n == 3) {
+        pair.countDown();
+        if (!pair.await(2, TimeUnit.SECONDS)) throw new IllegalStateException("No overlap");
+      }
+      return new GainBenchmark.Timing(new GainScanner.Reading(-2, .52), 100, 65);
+    }, done, () -> {});
+    if (done.get() != 8 || result.matching != 4 || result.different != 0 || result.unreadable != 0
+        || result.pcm != 260 || result.other != 140)
+      throw new AssertionError("Speed test must measure both ways and compare exact readings");
+    calls.set(0);
+    GainBenchmark.Result failures = GainBenchmark.compare(batch, track -> {
+      double x = calls.getAndIncrement() == 0 ? .53 : .52;
+      return new GainBenchmark.Timing(track == batch.get(2) ? null
+          : new GainScanner.Reading(-2, x), 100, 65);
+    }, new AtomicInteger(), () -> {});
+    if (failures.unreadable != 1 || failures.different != 1 || failures.matching != 2)
+      throw new AssertionError("Speed test must flag unreadable or different results");
+    CountDownLatch started = new CountDownLatch(1), workerStopped = new CountDownLatch(1);
+    AtomicInteger canceled = new AtomicInteger();
+    Thread coordinator = new Thread(() -> {
+      try {
+        GainBenchmark.compare(batch, track -> {
+          started.countDown();
+          try { new CountDownLatch(1).await(); }
+          finally { workerStopped.countDown(); }
+          return null;
+        }, canceled, () -> {});
+      } catch (InterruptedException expected) {
+        // Canceling the coordinator interrupts the scanner pool, too.
+      }
+    });
+    coordinator.start();
+    boolean didStart = started.await(2, TimeUnit.SECONDS);
+    coordinator.interrupt();
+    coordinator.join(2000);
+    if (!didStart || coordinator.isAlive() || !workerStopped.await(2, TimeUnit.SECONDS)
+        || canceled.get() != 0)
+      throw new AssertionError("Speed test cancellation must stop workers without recording progress");
+  }
+
+  public static void main(String[] args) throws Exception {
     peaks();
     pcm();
+    speedComparison();
     System.out.println("ReplayGain scanner parity tests passed");
     if (args.length > 0 && "--benchmark".equals(args[0])) benchmark();
   }
