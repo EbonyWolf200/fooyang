@@ -51,6 +51,27 @@ public final class LogicTest {
     check(FooyinLogic.landscapeCoverSize(0, 220, 242) == 0,
         "landscape art waits for layout measurement");
 
+    PlayNextOrder priority = new PlayNextOrder();
+    priority.inserted(2, true);
+    priority.inserted(2, true);
+    priority.inserted(0, false);
+    check(priority.peek(false, 0) == 3, "latest explicit pick comes first");
+    check(priority.peek(false, 2) == -1 && priority.peek(true, 2) == 3,
+        "automatic repeat-one remains on but manual next uses the pick");
+    check(priority.displayOrder(Arrays.asList(0, 1, 2, 4, 3), 1)
+        .equals(Arrays.asList(0, 1, 3, 4, 2)), "queue shows pending picks after current");
+    priority.started(3);
+    check(priority.peek(false, 0) == 4, "starting the pick consumes it");
+    priority.removed(1);
+    check(priority.peek(false, 0) == 3, "deleting an earlier track remaps the pick");
+    PlayNextOrder restored = new PlayNextOrder();
+    restored.restore(priority.save(), 4, 0);
+    check(restored.peek(false, 0) == 3, "pending track survives save and restore");
+    restored.restore("3,3,-2,99,bad,0", 4, 0);
+    check(restored.save().equals("3"), "restore ignores invalid, duplicate, and playing entries");
+    restored.removed(3);
+    check(restored.peek(false, 0) == -1, "removing a pending track clears it");
+
     UpdateSpec stable = new UpdateSpec(23, "1.0.0", "fooyin-mobile-v1.0.0.apk",
         String.join("", Collections.nCopies(64, "a")), 1024);
     check(UpdateSpec.newer(stable.versionCode, 22), "stable upgrade from 0.2.6 beta");

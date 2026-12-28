@@ -1,4 +1,4 @@
-# Fooyang — Android music player (1.0.7)
+# Fooyang — Android music player (1.0.8)
 
 The unofficial fooyin mobile companion.
 
@@ -48,6 +48,12 @@ and device equalizer are newly written against the Android platform SDK.
 - FooScript support is a limited display-only subset rather than the original
   parser/runtime. No automatic smart playlists or desktop plugins.
 - Device DSP, USB behavior, and codec support vary by device.
+
+## 1.0.8
+
+- Long-press any song for Play next, even when Random is active. The queue
+  labels explicitly picked tracks. Random or Shuffle resumes after the picks.
+- Repeat One still repeats automatically; manually pressing Next honors picks.
 
 ## 1.0.7
 
@@ -317,7 +323,7 @@ export ECJ_JAR=/path/to/ecj-3.39.0.jar
 ./build.sh
 ```
 
-The script creates build/fooyang-v1.0.7.apk. By default, it creates
+The script creates build/fooyang-v1.0.8.apk. By default, it creates
 a local development key if none exists. The signing key is intentionally
 excluded from this source archive. Keep a signing key private. Android will
 not install a later build with a different signing certificate as an update.

@@ -1002,11 +1002,13 @@ public final class FooyangActivity extends Activity {
     if (screen.equals("queue")) {
       if (playback != null) {
         boolean random = playback.randomActive();
-        int currentPosition = playback.order.indexOf(playback.index);
-        for (int position = 0; position < playback.order.size(); position++) {
-          int i = playback.order.get(position);
+        List<Integer> displayOrder = playback.playNext.displayOrder(playback.order, playback.index);
+        int currentPosition = displayOrder.indexOf(playback.index);
+        for (int position = 0; position < displayOrder.size(); position++) {
+          int i = displayOrder.get(position);
           Track t = playback.queue.get(i);
-          String state = i == playback.index ? "Now • " : !random && position < currentPosition ? "Earlier • " : "";
+          String state = i == playback.index ? "Now • " : playback.playNext.contains(i) ? "Play next • "
+              : !random && position < currentPosition ? "Earlier • " : "";
           Item item =
               new Item(
                   t,
@@ -1364,8 +1366,6 @@ public final class FooyangActivity extends Activity {
                 "Add to playlist",
                 "Rate track",
                 "Track details"));
-    boolean random = playback != null && playback.randomActive();
-    if (random) options.remove(0);
     if (qIndex >= 0) options.add("Remove from queue");
     else if (category.equals("Playlists") && group != null && store.playlists().containsKey(group))
       options.add("Remove from playlist");
@@ -1374,9 +1374,13 @@ public final class FooyangActivity extends Activity {
         .setItems(
             options.toArray(new String[0]),
             (d, p) -> {
-              switch (p + (random ? 1 : 0)) {
+              switch (p) {
                 case 0:
-                  if (playback != null) playback.enqueue(track, true);
+                  if (playback == null) toast("Playback service is starting. Try again.");
+                  else {
+                    playback.enqueue(track, true);
+                    toast("Queued to play next");
+                  }
                   break;
                 case 1:
                   if (playback != null) playback.enqueue(track, false);
