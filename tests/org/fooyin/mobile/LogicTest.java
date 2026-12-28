@@ -380,6 +380,15 @@ public final class LogicTest {
     check(ArtworkRequest.scaleEdge(1200, 1200, 320) == 320
         && ArtworkRequest.scaleEdge(600, 1200, 320) == 160
         && ArtworkRequest.scaleEdge(24, 24, 320) == 24, "artwork size bound and aspect ratio");
+    check(FullEqBands.CENTER_HZ.length == 10 && FullEqBands.cutoffHz(9) == 20_000,
+        "full-audible-range EQ bands");
+    for (int i = 1; i < 10; i++)
+      check(FullEqBands.cutoffHz(i) > FullEqBands.cutoffHz(i - 1), "ordered EQ cutoff");
+    check(FullEqBands.interpolate(new int[]{100, 400}, new int[]{-600, 600}, 200) == 0,
+        "EQ curve migration uses octaves");
+    check(FullEqBands.interpolate(new int[]{100, 400}, new int[]{-1500, 1800}, 40) == -1200
+        && FullEqBands.interpolate(new int[]{100, 400}, new int[]{-1500, 1800}, 800) == 1200,
+        "EQ migration keeps bounded endpoints");
     System.out.println(
         "PASS: format, nested format, replace, ReplayGain source/clip/order/boost/true peak, shuffle and random order, library category order, storage filtering and selected sources, update validation, loudness and sample peak, FLAC"
             + " and ID3 tag parsing, LRC synchronization, continuous seek, reversed PCM, artwork request ordering");

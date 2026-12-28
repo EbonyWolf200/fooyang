@@ -845,7 +845,6 @@ public final class PlaybackService extends Service {
             preloadReady = true;
             if (separatePreload) {
               preloadEq = createEq(q);
-              setEqBands(preloadEq);
             }
             applyPreloadGain();
             try {
@@ -885,7 +884,10 @@ public final class PlaybackService extends Service {
       Track t = queue.get(preloadedIndex);
       double target = scale(scanner.effective(t, tagCache.getOrDefault(t.uri, new FooyinLogic.Gain())));
       try {
-        if (separatePreload) preloadGainEffect.apply(preloaded.getAudioSessionId(), target);
+        if (separatePreload) {
+          preloadGainEffect.apply(preloaded.getAudioSessionId(), target, store.prefs, preloadEq);
+          setEqBands(preloadEq, !preloadGainEffect.fullEqActive());
+        }
         float vol = (float) Math.min(1, target);
         preloaded.setVolume(vol, vol);
       } catch (Exception ignored) {
@@ -969,7 +971,8 @@ public final class PlaybackService extends Service {
     try {
       if (player != null) {
         if (prepared) {
-          boolean supported = gainEffect.apply(player.getAudioSessionId(), requested);
+          boolean supported = gainEffect.apply(player.getAudioSessionId(), requested, store.prefs, eq);
+          setEqBands(eq, !gainEffect.fullEqActive());
           boostUnavailable = requested > 1 && !supported;
           if (supported) gainScale = requested;
         }
@@ -1009,7 +1012,6 @@ public final class PlaybackService extends Service {
   private void setupEq() {
     if (eq != null) eq.release();
     eq = createEq(player);
-    applyEq();
   }
 
   void setSleep(int minutes) {
@@ -1034,20 +1036,23 @@ public final class PlaybackService extends Service {
     }
   }
 
-  void applyEq() {
-    setEqBands(eq);
-    setEqBands(preloadEq);
-  }
+  void applyEq() { applyGain(); }
 
-  private void setEqBands(Equalizer effect) {
+  boolean fullEqFallback() { return gainEffect.fullEqUnavailable(); }
+
+  private void setEqBands(Equalizer effect, boolean useDevice) {
     try {
       if (effect != null) {
+        if (!useDevice || !store.prefs.getBoolean("eq_enabled", false)) {
+          if (effect.getEnabled()) effect.setEnabled(false);
+          return;
+        }
         short[] range = effect.getBandLevelRange();
         for (short i = 0; i < effect.getNumberOfBands(); i++) {
           int level = store.prefs.getInt("eq_" + i, 0);
           effect.setBandLevel(i, (short) Math.max(range[0], Math.min(range[1], level)));
         }
-        effect.setEnabled(store.prefs.getBoolean("eq_enabled", false));
+        if (!effect.getEnabled()) effect.setEnabled(true);
       }
     } catch (Exception ignored) {}
   }

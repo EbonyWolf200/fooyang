@@ -249,6 +249,13 @@ public final class FooyangActivity extends Activity {
       muted = getColor(dark ? android.R.color.system_neutral2_200 : android.R.color.system_neutral2_700);
       accent = getColor(dark ? android.R.color.system_accent1_200 : android.R.color.system_accent1_700);
       lightBars = !dark;
+    } else if (theme.equals("AMOLED Violet")) {
+      bg = 0xff000000;
+      panel = 0xff16121d;
+      line = 0xff36274b;
+      fg = 0xfff4effa;
+      muted = 0xffb9aac9;
+      accent = 0xffbd90ff;
     } else if (theme.equals("AMOLED")) {
       bg = 0xff000000;
       panel = 0xff111418;
@@ -568,8 +575,6 @@ public final class FooyangActivity extends Activity {
     weight(h, titles);
     if (name.equals("Fooyang")) {
       add(h, button("⚙", this::showSettings), 48, 44);
-      space(h, 6);
-      add(h, button("⋮", this::libraryMenu), 48, 44);
     }
     add(root, h, -1, -2);
     space(root, 10);
@@ -1728,7 +1733,9 @@ public final class FooyangActivity extends Activity {
     for (String shortcut : playerShortcuts()) {
       if (shortcut.equals("Hidden")) continue;
       if (actions.getChildCount() > 0) space(actions, 5);
-      TextView action = button(shortcut, () -> runShortcut(shortcut));
+      boolean speedShortcut = shortcut.equals("Playback speed and pitch");
+      TextView action = button(speedShortcut ? "Speed / Pitch" : shortcut, () -> runShortcut(shortcut));
+      if (speedShortcut) action.setContentDescription(shortcut);
       action.setTextSize(13);
       action.setMaxLines(2);
       action.setPadding(dp(3), 0, dp(3), 0);
@@ -1787,7 +1794,7 @@ public final class FooyangActivity extends Activity {
 
   static final String[] DEFAULT_SHORTCUTS = {"Queue", "EQ", "Lyrics", "More"};
   static final String[] SHORTCUT_OPTIONS = {"Queue", "EQ", "Lyrics", "More",
-      "ReplayGain", "Scan gain", "Album art", "Settings", "Hidden"};
+      "ReplayGain", "Scan gain", "Album art", "Settings", "Playback speed and pitch", "Hidden"};
 
   String[] playerShortcuts() {
     String[] selected = DEFAULT_SHORTCUTS.clone();
@@ -1809,6 +1816,7 @@ public final class FooyangActivity extends Activity {
       case "Scan gain": scanChoices(); break;
       case "Album art": coverMenu(); break;
       case "Settings": showSettings(); break;
+      case "Playback speed and pitch": speedDialog(); break;
     }
   }
 
@@ -2319,6 +2327,8 @@ public final class FooyangActivity extends Activity {
             fg);
     add(c, t, -1, -2);
     SeekBar bar = new SeekBar(this);
+    bar.setProgressTintList(ColorStateList.valueOf(accent));
+    bar.setThumbTintList(ColorStateList.valueOf(accent));
     bar.setMax(30);
     bar.setProgress(Math.round((store.prefs.getFloat(key, 1f) - .5f) * 20));
     add(c, bar, -1, 44);
@@ -2530,8 +2540,8 @@ public final class FooyangActivity extends Activity {
                 "Theme",
                 "theme",
                 Build.VERSION.SDK_INT >= 31
-                    ? new String[] {"Graphite", "AMOLED", "Light", "Material You"}
-                    : new String[] {"Graphite", "AMOLED", "Light"},
+                    ? new String[] {"Graphite", "AMOLED", "AMOLED Violet", "Light", "Material You"}
+                    : new String[] {"Graphite", "AMOLED", "AMOLED Violet", "Light"},
                 "Graphite",
                 () -> {
                   applyTheme();
@@ -2543,6 +2553,7 @@ public final class FooyangActivity extends Activity {
         store.prefs.getString("format", "%title%"),
         this::formatDialog);
     section(c, "Playback");
+    setting(c, "Playback queue", "Manage upcoming tracks", this::showQueue);
     check(c, "Use Random instead of Shuffle", "random_instead_of_shuffle", false, () -> {
       if (playback != null) playback.shuffleControlChanged();
     });
@@ -2551,7 +2562,6 @@ public final class FooyangActivity extends Activity {
     randomHelp.setPadding(dp(10), 0, dp(10), dp(8));
     add(c, randomHelp, -1, -2);
     setting(c, "ReplayGain", store.prefs.getString("rg_mode", "Off"), this::gainDialog);
-    setting(c, "Scan ReplayGain", "Measure tracks or the music library", this::scanChoices);
     setting(c, "Now Playing shortcuts", "Choose and reorder four buttons", this::shortcutDialog);
     setting(
         c,
@@ -2588,12 +2598,12 @@ public final class FooyangActivity extends Activity {
         ? "Selected music folders" : "Internal and removable storage", this::rescanLibrary);
     setting(c, "Category order", "Reorder the tabs at the top of the library", this::categoryOrderDialog);
     setting(c, "Import audio files", "Use Android's file picker", this::pickAudio);
+    setting(c, "Create playlist", "Start a new playlist", () -> createPlaylist(null));
     setting(c, "Audio permission", hasAudioPermission() ? "Granted" : "Allow access to your local music",
         this::audioPermissionAction);
     section(c, "About");
     setting(c, "App updates", "Installed: " + installedVersion(), this::appUpdates);
     setting(c, "About Fooyang", installedVersion() + " • GPL-3.0-or-later", this::about);
-    setting(c, "Playback queue", "Manage upcoming tracks", this::showQueue);
   }
 
   private static final String[] SEEK_SPEED_NAMES = {"Gentle", "Normal", "Fast"};
@@ -3024,70 +3034,103 @@ public final class FooyangActivity extends Activity {
   }
 
   void eqDialog() {
-    if (playback == null || playback.eq == null) {
-      toast("Start a track to initialize your device equalizer.");
-      return;
-    }
-    android.media.audiofx.Equalizer eq = playback.eq;
+    boolean forcedDevice = store.prefs.getBoolean(SessionBoost.FORCE_DEVICE_EQ, false);
+    boolean automaticFallback = !forcedDevice && playback != null && playback.fullEqFallback();
+    boolean usingDevice = forcedDevice || automaticFallback;
     LinearLayout c = column();
     c.setPadding(dp(18), dp(7), dp(18), dp(7));
-    check(
-        c,
-        "Enable equalizer",
-        "eq_enabled",
-        false,
-        () -> {
-          if (playback != null) playback.applyEq();
-        });
-    ArrayList<SeekBar> sliders = new ArrayList<>();
-    try {
-      short[] range = eq.getBandLevelRange();
-      int min = range[0], max = range[1];
-      for (short i = 0; i < eq.getNumberOfBands(); i++) {
-        final int n = i;
-        int hz = eq.getCenterFreq(i) / 1000;
-        TextView l = txt(hz + " Hz • " + (store.prefs.getInt("eq_" + i, 0) / 100f) + " dB", 13, fg);
-        add(c, l, -1, -2);
-        SeekBar s = new SeekBar(this);
-        s.setMax(max - min);
-        s.setProgress(store.prefs.getInt("eq_" + i, 0) - min);
-        add(c, s, -1, 40);
-        sliders.add(s);
-        s.setOnSeekBarChangeListener(
-            new SeekBar.OnSeekBarChangeListener() {
-              public void onStartTrackingTouch(SeekBar b) {}
-
-              public void onStopTrackingTouch(SeekBar b) {}
-
-              public void onProgressChanged(SeekBar b, int v, boolean u) {
-                if (u) {
-                  store.prefs.edit().putInt("eq_" + n, v + min).apply();
-                  l.setText(hz + " Hz • " + ((v + min) / 100f) + " dB");
-                  if (playback != null) playback.applyEq();
-                }
-              }
-            });
+    final AlertDialog[] shown = {null};
+    check(c, "Enable equalizer", "eq_enabled", false, () -> {
+      if (playback != null) {
+        playback.applyEq();
+        if (!usingDevice && playback.fullEqFallback() && shown[0] != null) {
+          shown[0].dismiss();
+          eqDialog();
+        }
       }
-    } catch (Exception ignored) {
+    });
+    check(c, "Use Android device equalizer", SessionBoost.FORCE_DEVICE_EQ, false, () -> {
+      if (playback != null) playback.applyEq();
+      if (shown[0] != null) shown[0].dismiss();
+      eqDialog();
+    });
+
+    String detail;
+    if (automaticFallback)
+      detail = "Full 10-band EQ isn't available for this audio session. Showing device controls.";
+    else if (usingDevice) detail = "Using the equalizer supplied by Android.";
+    else detail = "31 Hz–16 kHz · 10 bands · ±12 dB. Boosting bands can cause clipping even with ReplayGain clipping protection.";
+    add(c, txt(detail, 12, muted), -1, -2);
+
+    ArrayList<String> keys = new ArrayList<>();
+    if (!usingDevice) {
+      for (int i = 0; i < FullEqBands.CENTER_HZ.length; i++) {
+        String key = SessionBoost.fullKey(i);
+        keys.add(key);
+        eqBandControl(c, key, FullEqBands.CENTER_HZ[i], FullEqBands.MIN_MB, FullEqBands.MAX_MB);
+      }
+    } else {
+      android.media.audiofx.Equalizer eq = playback == null ? null : playback.eq;
+      try {
+        if (eq != null) {
+          short[] range = eq.getBandLevelRange();
+          for (short i = 0; i < eq.getNumberOfBands(); i++) {
+            String key = "eq_" + i;
+            keys.add(key);
+            eqBandControl(c, key, eq.getCenterFreq(i) / 1000, range[0], range[1]);
+          }
+        }
+      } catch (RuntimeException ignored) {}
+      if (keys.isEmpty()) {
+        boolean selected = playback != null && playback.current() != null;
+        add(c, txt(selected ? "No device EQ controls are available for this audio session."
+            : "Start a track to check whether the device equalizer is available.", 13, muted), -1, -2);
+      }
     }
     ScrollView scroll = new ScrollView(this);
     scroll.addView(c);
-    dialogBuilder()
-        .setTitle("Device equalizer")
+    shown[0] = dialogBuilder()
+        .setTitle(usingDevice ? "Device equalizer" : "10-band equalizer")
         .setView(scroll)
-        .setNeutralButton(
-            "Reset",
-            (d, p) -> {
-              for (int i = 0; i < sliders.size(); i++)
-                store.prefs.edit().putInt("eq_" + i, 0).apply();
-              if (playback != null) playback.applyEq();
-            })
-        .setPositiveButton(
-            "Done",
-            (d, p) -> {
-              if (screen.equals("settings")) showSettings();
-            })
+        .setNeutralButton("Reset", (d, p) -> {
+          android.content.SharedPreferences.Editor edit = store.prefs.edit();
+          for (String key : keys) edit.putInt(key, 0);
+          edit.apply();
+          if (playback != null) playback.applyEq();
+        })
+        .setPositiveButton("Done", (d, p) -> {
+          if (screen.equals("settings")) showSettings();
+        })
         .show();
+  }
+
+  private void eqBandControl(LinearLayout c, String key, int hz, int min, int max) {
+    String f = hz >= 1000 && hz % 1000 == 0 ? (hz / 1000) + " kHz" : hz + " Hz";
+    int value = Math.max(min, Math.min(max, store.prefs.getInt(key, 0)));
+    TextView label = txt(eqBandLabel(f, value), 13, fg);
+    add(c, label, -1, -2);
+    SeekBar band = new SeekBar(this);
+    band.setContentDescription(f + " equalizer band");
+    band.setProgressTintList(ColorStateList.valueOf(accent));
+    band.setThumbTintList(ColorStateList.valueOf(accent));
+    band.setMax(max - min);
+    band.setProgress(value - min);
+    add(c, band, -1, 40);
+    band.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+      public void onStartTrackingTouch(SeekBar b) {}
+      public void onStopTrackingTouch(SeekBar b) {}
+      public void onProgressChanged(SeekBar b, int progress, boolean user) {
+        if (!user) return;
+        int updated = progress + min;
+        store.prefs.edit().putInt(key, updated).apply();
+        label.setText(eqBandLabel(f, updated));
+        if (playback != null) playback.applyEq();
+      }
+    });
+  }
+
+  private static String eqBandLabel(String frequency, int millibels) {
+    return String.format(Locale.getDefault(), "%s • %+.1f dB", frequency, millibels / 100f);
   }
 
   String installedVersion() {
@@ -3229,6 +3272,8 @@ public final class FooyangActivity extends Activity {
   }
 
   AlertDialog.Builder dialogBuilder() {
+    if ("AMOLED Violet".equals(store.prefs.getString("theme", "Graphite")))
+      return new AlertDialog.Builder(this, org.fooyin.mobile.unofficial.R.style.AmoledVioletDialog);
     if (materialYou())
       return new AlertDialog.Builder(this, org.fooyin.mobile.unofficial.R.style.MaterialYouDialog);
     return new AlertDialog.Builder(
