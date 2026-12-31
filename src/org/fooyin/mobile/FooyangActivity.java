@@ -1001,6 +1001,50 @@ public final class FooyangActivity extends Activity {
     }
   }
 
+  // Preserve navigation: an artwork representative is not a playable row.
+  private Item withCovers(Item item, List<Track> tracks) {
+    if (tracks.isEmpty()) return item;
+    item.artGroup = new ArrayList<>(4);
+    Set<String> albums = new HashSet<>();
+    for (Track candidate : tracks) {
+      if (category.equals("Albums") || albums.add(coverKey(candidate)))
+        item.artGroup.add(candidate);
+      if (item.artGroup.size() == 4) return item;
+    }
+    for (Track candidate : tracks) {
+      if (!item.artGroup.contains(candidate)) item.artGroup.add(candidate);
+      if (item.artGroup.size() == 4) break;
+    }
+    return item;
+  }
+
+  private void addSmartPlaylists(ArrayList<Item> items, String q) {
+    boolean favorites = "♥ favorites".contains(q);
+    boolean recent = "recently played".contains(q);
+    if (!favorites && !recent) return;
+    ArrayList<Track> liked = new ArrayList<>(4), latest = new ArrayList<>(4);
+    long[] times = new long[4];
+    for (Track t : library) {
+      if (favorites && liked.size() < 4 && store.fav(t)) liked.add(t);
+      if (!recent) {
+        if (liked.size() == 4) break;
+        continue;
+      }
+      long when = store.prefs.getLong("recent:" + t.uri, 0);
+      if (when <= times[3]) continue;
+      int pos = 0;
+      while (pos < latest.size() && times[pos] >= when) pos++;
+      for (int i = 3; i > pos; --i) times[i] = times[i - 1];
+      times[pos] = when;
+      if (latest.size() == 4) latest.remove(3);
+      latest.add(pos, t);
+    }
+    if (favorites)
+      items.add(withCovers(new Item("♥ Favorites", "Favorites", "Loved tracks", "", "♥"), liked));
+    if (recent)
+      items.add(withCovers(new Item("Recently played", "Recently played", "Listening history", "", "◷"), latest));
+  }
+
   void refreshRows() {
     if (adapter == null) return;
     ArrayList<Item> items = new ArrayList<>();
@@ -1034,13 +1078,11 @@ public final class FooyangActivity extends Activity {
                playback != null && playback.repeat == 1 ? " • Repeat all" : ""));
     } else if (category.equals("Playlists") && group == null) {
       String q = search.toLowerCase(Locale.ROOT);
-      if ("♥ favorites".contains(q))
-        items.add(new Item("♥ Favorites", "Favorites", "Loved tracks", "", "♥"));
-      if ("recently played".contains(q))
-        items.add(new Item("Recently played", "Recently played", "Listening history", "", "◷"));
+      addSmartPlaylists(items, q);
       for (Map.Entry<String, ArrayList<Track>> e : store.playlists().entrySet())
         if (e.getKey().toLowerCase(Locale.ROOT).contains(q))
-          items.add(new Item(e.getKey(), e.getKey(), e.getValue().size() + " tracks", "", "≡"));
+          items.add(withCovers(new Item(e.getKey(), e.getKey(),
+              e.getValue().size() + " tracks", "", "≡"), e.getValue()));
       items.add(new Item("+", "New playlist", "Create your own collection", "", "+"));
       status.setText("Your playlists");
     } else if (!category.equals("Tracks") && group == null) {
@@ -1061,23 +1103,7 @@ public final class FooyangActivity extends Activity {
           sub = FolderLocation.storage(t) + " • " + sub;
         Item item = new Item(e.getKey(), displayGroup(e.getKey()), sub, "›",
             category.equals("Folders") ? "▱" : category.equals("Albums") ? "◉" : "♫");
-        if (showsLibraryCovers()) {
-          item.artGroup = new ArrayList<>();
-          Set<String> albums = new HashSet<>();
-          // For artist rows, try a representative from several releases before giving up.
-          for (Track candidate : e.getValue()) {
-            if (item.artGroup.size() == 4) break;
-            if (category.equals("Albums") || albums.add(coverKey(candidate)))
-              item.artGroup.add(candidate);
-          }
-          if (!category.equals("Albums") && item.artGroup.size() < 4) {
-            for (Track candidate : e.getValue()) {
-              if (item.artGroup.size() == 4) break;
-              if (!item.artGroup.contains(candidate)) item.artGroup.add(candidate);
-            }
-          }
-        }
-        items.add(item);
+        items.add(withCovers(item, e.getValue()));
       }
       status.setText(m.size() + " " + category.toLowerCase(Locale.ROOT));
     } else {
@@ -1198,8 +1224,7 @@ public final class FooyangActivity extends Activity {
   }
 
   boolean showsLibraryCovers() {
-    return screen.equals("library") && (category.equals("Tracks") || category.equals("Albums")
-        || category.equals("Artists") || category.equals("Album artists"));
+    return screen.equals("library");
   }
 
   void invalidateThumbs() {
@@ -1215,7 +1240,13 @@ public final class FooyangActivity extends Activity {
     if (showsLibraryCovers() || item.queueIndex >= 0) {
       if (item.artGroup != null && !item.artGroup.isEmpty()) {
         candidates.addAll(item.artGroup);
-        key = category + ":" + item.key + ":" + candidates.get(0).uri;
+        // A playlist may change without changing its name or first track.
+        StringBuilder id = new StringBuilder("group:");
+        for (String value : new String[] {category, item.key})
+          id.append(value.length()).append(':').append(value);
+        for (Track candidate : candidates)
+          id.append(candidate.uri.length()).append(':').append(candidate.uri);
+        key = id.toString();
       } else if (item.track != null) {
         Track t = item.track;
         key = "track:" + t.uri;
